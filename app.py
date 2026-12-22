@@ -46,53 +46,10 @@ def yahoo_weekly_closes(symbol):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def google_weekly_closes(google_symbol):
-    url = (
-        "https://www.google.com/finance/getprices"
-        f"?q={urllib.parse.quote(google_symbol)}"
-        "&x=NSE&i=604800&p=5Y&f=d,c"
-    )
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=30) as response:
-        lines = response.read().decode("utf-8", errors="replace").splitlines()
-
-    base_timestamp = None
-    rows = []
-    for line in lines:
-        if line.startswith("COLUMNS=") or line.startswith("EXCHANGE"):
-            continue
-        parts = line.split(",")
-        if len(parts) < 2:
-            continue
-        timestamp_text = parts[0].strip()
-        try:
-            close = float(parts[1])
-        except (OverflowError, ValueError):
-            continue
-        if timestamp_text.startswith("a"):
-            base_timestamp = int(timestamp_text[1:])
-            timestamp = base_timestamp
-        elif base_timestamp is not None and timestamp_text.isdigit():
-            timestamp = base_timestamp + int(timestamp_text) * 604800
-        else:
-            continue
-        rows.append((datetime.fromtimestamp(timestamp), close))
-    return rows
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
 def weekly_closes(benchmark):
-    google_symbol = "NIFTY_50" if benchmark == "NIFTY_50" else "NIFTY_500"
-    try:
-        rows = google_weekly_closes(google_symbol)
-        if len(rows) >= 53:
-            return rows, "Google Finance"
-    except Exception:
-        pass
-
     yahoo_symbol = "^NSEI" if benchmark == "NIFTY_50" else "^CRSLDX"
     rows = yahoo_weekly_closes(yahoo_symbol)
-    return rows, "Yahoo Finance fallback"
+    return rows, "Yahoo Finance"
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -181,17 +138,11 @@ n2_manual = st.sidebar.number_input(
 
 st.title("📈 Weekly RS Scanner")
 st.caption(
-    "N values use live Nifty 50 or Nifty 500 data, the scan runs on Chartink, "
-    "and selected stocks can be downloaded as an Excel file."
+    "Buy-only weekly scan using Yahoo Finance benchmark data and Chartink. "
+    "Download selected stocks as an Excel file."
 )
 
-with st.expander("Scan filters (edit if Chartink rejects a line)"):
-    filters = st.text_area(
-        "Filters",
-        DEFAULT_FILTERS,
-        height=230,
-        help="[N1], [N2], [P1], [P2] are replaced automatically.",
-    )
+filters = DEFAULT_FILTERS
 
 if st.button("Run scan", type="primary"):
     st.session_state.pop("result", None)
