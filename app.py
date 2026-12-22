@@ -165,6 +165,10 @@ def yahoo_period_bars(symbol, timeframe):
 
 
 FUNDAMENTAL_COLUMNS = [
+    "EPS (₹/share)",
+    "Revenue (₹ Cr)",
+    "Net Income (₹ Cr)",
+    "Operating Income (₹ Cr)",
     "Market Cap (₹ Cr)",
     "Trailing P/E",
     "ROE (%)",
@@ -172,10 +176,22 @@ FUNDAMENTAL_COLUMNS = [
     "Revenue Growth (%)",
     "Earnings Growth (%)",
 ]
+FUNDAMENTAL_DEFAULTS = {
+    "EPS (₹/share)": (">", 20.0),
+    "Revenue (₹ Cr)": (">", 100.0),
+    "Net Income (₹ Cr)": (">", 0.0),
+    "Operating Income (₹ Cr)": (">", 0.0),
+    "Market Cap (₹ Cr)": (">", 1_000.0),
+    "Trailing P/E": ("<", 40.0),
+    "ROE (%)": (">", 10.0),
+    "Debt/Equity (%)": ("<", 100.0),
+    "Revenue Growth (%)": (">", 0.0),
+    "Earnings Growth (%)": (">", 0.0),
+}
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def yahoo_fundamentals(symbol):
+def yahoo_fundamentals(symbol, statement_period):
     session = requests.Session()
     session.headers.update(UA)
     session.get("https://fc.yahoo.com", timeout=15)
@@ -195,7 +211,10 @@ def yahoo_fundamentals(symbol):
     response = session.get(
         url,
         params={
-            "modules": "price,summaryDetail,financialData",
+            "modules": (
+                "price,summaryDetail,financialData,defaultKeyStatistics,"
+                "incomeStatementHistory,incomeStatementHistoryQuarterly"
+            ),
             "crumb": crumb,
         },
         timeout=20,
@@ -207,12 +226,14 @@ def yahoo_fundamentals(symbol):
             f"Yahoo Finance returned no fundamentals for {symbol}: "
             f"{summary.get('error') or 'empty result'}"
         )
-    return parse_yahoo_fundamentals(summary["result"][0])
+    return parse_yahoo_fundamentals(summary["result"][0], statement_period)
 
 
-def parse_yahoo_fundamentals(result):
-    def raw(module, key):
-        value = result.get(module, {}).get(key)
+def parse_yahoo_fundamentals(result, statement_period):
+    def raw_value(source, key):
+        if not isinstance(source, dict):
+            return None
+        value = source.get(key)
         if not isinstance(value, dict):
             return None
         value = value.get("raw")
@@ -221,11 +242,65 @@ def parse_yahoo_fundamentals(result):
         except (TypeError, ValueError):
             return None
 
+    def raw(module, key):
+        return raw_value(result.get(module, {}), key)
+
+    statement_module = (
+        "incomeStatementHistoryQuarterly"
+        if statement_period == "Quarterly"
+        else "incomeStatementHistory"
+    )
+    statement = result.get(statement_module, {})
+    if not isinstance(statement, dict):
+        statement = {}
+    reports = statement.get("incomeStatementHistory", [])
+    if not isinstance(reports, list):
+        reports = []
+    reports = [item for item in reports if isinstance(item, dict)]
+    report = max(
+        reports,
+        key=lambda item: raw_value(item, "endDate") or 0,
+        default={},
+    )
+
+    def report_value(*keys):
+        for key in keys:
+            value = raw_value(report, key)
+            if value is not None:
+                return value
+        return None
+
+    revenue = report_value("totalRevenue", "operatingRevenue")
+    net_income = report_value(
+        "netIncome",
+        "netIncomeApplicableToCommonShares",
+        "netIncomeFromContinuingOps",
+        "netIncomeCommonStockholders",
+    )
+    operating_income = report_value("operatingIncome", "ebit")
+    eps = report_value(
+        "basicEPS", "basicEps", "BasicEPS", "dilutedEPS", "dilutedEps", "DilutedEPS"
+    )
+    shares_outstanding = (
+        raw("defaultKeyStatistics", "sharesOutstanding")
+        or raw("price", "sharesOutstanding")
+    )
+    if eps is None and net_income is not None and shares_outstanding:
+        eps = net_income / shares_outstanding
+
     market_cap = raw("price", "marketCap")
     roe = raw("financialData", "returnOnEquity")
     revenue_growth = raw("financialData", "revenueGrowth")
     earnings_growth = raw("financialData", "earningsGrowth")
     return {
+        "EPS (₹/share)": eps,
+        "Revenue (₹ Cr)": revenue / 10_000_000 if revenue is not None else None,
+        "Net Income (₹ Cr)": (
+            net_income / 10_000_000 if net_income is not None else None
+        ),
+        "Operating Income (₹ Cr)": (
+            operating_income / 10_000_000 if operating_income is not None else None
+        ),
         "Market Cap (₹ Cr)": market_cap / 10_000_000 if market_cap is not None else None,
         "Trailing P/E": raw("summaryDetail", "trailingPE"),
         "ROE (%)": roe * 100 if roe is not None else None,
@@ -235,7 +310,7 @@ def parse_yahoo_fundamentals(result):
     }
 
 
-def apply_fundamental_filters(df, filters):
+def apply_fundamental_filters(df, filters, statement_period):
     if df.empty or not filters:
         return df, 0, 0
 
@@ -246,7 +321,7 @@ def apply_fundamental_filters(df, filters):
     completed = 0
 
     def fetch(row):
-        return yahoo_fundamentals(f"{row['Symbol']}.NS")
+        return yahoo_fundamentals(f"{row['Symbol']}.NS", statement_period)
 
     with ThreadPoolExecutor(max_workers=4) as executor:
         futures = {executor.submit(fetch, row): row for _, row in df.iterrows()}
@@ -257,16 +332,16 @@ def apply_fundamental_filters(df, filters):
                 values = future.result()
                 missing = False
                 passes = True
-                for column, (operator, threshold) in filters.items():
+                for column, operator, threshold in filters:
                     value = values[column]
                     if value is None or not math.isfinite(value):
                         missing = True
                         passes = False
                     elif column == "Trailing P/E" and value <= 0:
                         passes = False
-                    elif operator == "min" and value < threshold:
+                    elif operator == ">" and value <= threshold:
                         passes = False
-                    elif operator == "max" and value > threshold:
+                    elif operator == "<" and value >= threshold:
                         passes = False
                 if missing:
                     missing_count += 1
@@ -889,64 +964,49 @@ n2_manual = st.sidebar.number_input(
     "N2", 0.0, 10.0, 1.0, 0.0001, format="%.4f", disabled=not manual
 )
 with st.sidebar.expander("Fundamental filters"):
-    use_market_cap = st.checkbox("Minimum market cap", False)
-    min_market_cap = st.number_input(
-        "Market cap minimum (₹ crore)",
-        0.0,
-        1_000_000.0,
-        1_000.0,
-        100.0,
-        disabled=not use_market_cap,
+    use_fundamentals = st.checkbox("Enable fundamental analysis (optional)", False)
+    fundamental_period = st.selectbox(
+        "Statement period",
+        ["Quarterly", "Yearly"],
+        disabled=not use_fundamentals,
     )
-    use_pe = st.checkbox("Maximum trailing P/E", False)
-    max_pe = st.number_input(
-        "Trailing P/E maximum", 0.0, 500.0, 40.0, 1.0, disabled=not use_pe
-    )
-    use_roe = st.checkbox("Minimum ROE", False)
-    min_roe = st.number_input(
-        "ROE minimum (%)", -100.0, 100.0, 10.0, 1.0, disabled=not use_roe
-    )
-    use_debt_equity = st.checkbox("Maximum debt/equity", False)
-    max_debt_equity = st.number_input(
-        "Debt/equity maximum (%)",
-        0.0,
-        10_000.0,
-        100.0,
-        10.0,
-        disabled=not use_debt_equity,
-    )
-    use_revenue_growth = st.checkbox("Minimum revenue growth", False)
-    min_revenue_growth = st.number_input(
-        "Revenue growth minimum (%)",
-        -100.0,
-        1_000.0,
-        0.0,
-        1.0,
-        disabled=not use_revenue_growth,
-    )
-    use_earnings_growth = st.checkbox("Minimum earnings growth", False)
-    min_earnings_growth = st.number_input(
-        "Earnings growth minimum (%)",
-        -100.0,
-        1_000.0,
-        0.0,
-        1.0,
-        disabled=not use_earnings_growth,
-    )
-
-fundamental_filters = {}
-if use_market_cap:
-    fundamental_filters["Market Cap (₹ Cr)"] = ("min", min_market_cap)
-if use_pe:
-    fundamental_filters["Trailing P/E"] = ("max", max_pe)
-if use_roe:
-    fundamental_filters["ROE (%)"] = ("min", min_roe)
-if use_debt_equity:
-    fundamental_filters["Debt/Equity (%)"] = ("max", max_debt_equity)
-if use_revenue_growth:
-    fundamental_filters["Revenue Growth (%)"] = ("min", min_revenue_growth)
-if use_earnings_growth:
-    fundamental_filters["Earnings Growth (%)"] = ("min", min_earnings_growth)
+    fundamental_filters = []
+    if use_fundamentals:
+        condition_count = st.number_input(
+            "Number of conditions", 1, len(FUNDAMENTAL_COLUMNS), 1, 1
+        )
+        st.caption(
+            "All conditions must pass. Quarterly/Yearly applies to statement "
+            "metrics; valuation and growth fields use Yahoo's latest values."
+        )
+        for condition_index in range(int(condition_count)):
+            metric = st.selectbox(
+                f"Metric {condition_index + 1}",
+                FUNDAMENTAL_COLUMNS,
+                index=condition_index % len(FUNDAMENTAL_COLUMNS),
+                key=f"fundamental_metric_{condition_index}",
+            )
+            operator, default_threshold = FUNDAMENTAL_DEFAULTS[metric]
+            condition_col, value_col = st.columns(2)
+            operator = condition_col.selectbox(
+                f"Condition {condition_index + 1}",
+                [">", "<"],
+                index=[">", "<"].index(operator),
+                key=f"fundamental_operator_{condition_index}",
+            )
+            threshold = value_col.number_input(
+                f"Value {condition_index + 1}",
+                -1_000_000_000.0,
+                1_000_000_000_000.0,
+                default_threshold,
+                1.0,
+                format="%.2f",
+                key=f"fundamental_threshold_{condition_index}",
+            )
+            fundamental_filters.append((metric, operator, float(threshold)))
+    else:
+        fundamental_period = "Quarterly"
+        fundamental_filters = []
 
 st.title("📈 Nifty RS Scanner")
 st.caption(
@@ -1146,12 +1206,8 @@ elif comparison:
         stock_config = (
             comparison_config,
             selected_index,
-            tuple(
-                sorted(
-                    (column, operator, float(threshold))
-                    for column, (operator, threshold) in fundamental_filters.items()
-                )
-            ),
+            fundamental_period,
+            tuple(sorted(fundamental_filters)),
         )
         if st.button("Scan all stocks in selected index", type="primary"):
             st.session_state.pop("stock_result", None)
@@ -1173,7 +1229,9 @@ elif comparison:
                     (comparison["n1"], comparison["n2"]) if manual else None,
                 )
                 stock_df, fundamental_failures, missing_fundamentals = (
-                    apply_fundamental_filters(stock_df, fundamental_filters)
+                    apply_fundamental_filters(
+                        stock_df, fundamental_filters, fundamental_period
+                    )
                 )
                 st.session_state["stock_result"] = {
                     "config": stock_config,
@@ -1185,6 +1243,7 @@ elif comparison:
                     "n2": comparison["n2"],
                     "index_label": selected_index,
                     "timeframe": timeframe,
+                    "fundamental_period": fundamental_period,
                     "p1": int(p1),
                     "p2": int(p2),
                     "df": stock_df,
@@ -1204,6 +1263,7 @@ elif comparison:
                     "n2": comparison["n2"],
                     "index_label": selected_index,
                     "timeframe": timeframe,
+                    "fundamental_period": fundamental_period,
                     "p1": int(p1),
                     "p2": int(p2),
                     "df": pd.DataFrame(),
@@ -1222,12 +1282,8 @@ if (
     == (
         comparison_config,
         st.session_state.get("selected_index_to_scan"),
-        tuple(
-            sorted(
-                (column, operator, float(threshold))
-                for column, (operator, threshold) in fundamental_filters.items()
-            )
-        ),
+        fundamental_period,
+        tuple(sorted(fundamental_filters)),
     )
 ):
     col1, col2, col3 = st.columns(3)
@@ -1318,6 +1374,7 @@ if (
                 "Index / universe": result["index_label"],
                 "RS benchmark": result["benchmark_label"],
                 "Timeframe": result["timeframe"],
+                "Fundamental period": result["fundamental_period"],
                 "RS period 1 (bars)": result["p1"],
                 "RS period 2 (bars)": result["p2"],
                 "Data source": result["data_source"],
@@ -1333,8 +1390,8 @@ if (
                 "RSI cross level": float(rsi_threshold),
                 "Fundamental filters": (
                     ", ".join(
-                        f"{column} {operator} {threshold}"
-                        for column, (operator, threshold) in fundamental_filters.items()
+                        f"{column} {operator} {threshold:g}"
+                        for column, operator, threshold in fundamental_filters
                     )
                     or "None"
                 ),

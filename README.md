@@ -16,6 +16,10 @@ strength over both RS periods, an equal-weight combined strength score, and a
 cross-list rank. The sidebar also lets you change Supertrend, EMA, and RSI
 periods/thresholds, and optionally apply market-cap, P/E, ROE, debt/equity,
 revenue-growth, and earnings-growth filters.
+Fundamental analysis is optional and can be toggled on or off. When enabled,
+filters support custom `>` / `<` conditions, including EPS, revenue, net income,
+and operating income, with Quarterly or Yearly statement data. Valuation and
+growth metrics use Yahoo Finance's latest values.
 
 Results can be downloaded as an Excel workbook or CSV for importing into
 Google Sheets.
