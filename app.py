@@ -15,7 +15,13 @@ import streamlit as st
 st.set_page_config(page_title="Weekly RS Scanner", page_icon="📈", layout="wide")
 
 UA = {"User-Agent": "Mozilla/5.0"}
+ALL_NIFTY_STOCKS = "All supported Nifty stocks"
 INDEX_SETTINGS = {
+    ALL_NIFTY_STOCKS: {
+        "yahoo_symbol": "^CRSLDX",
+        "constituents_file": None,
+        "benchmark_label": "Nifty 500",
+    },
     "Nifty 50": {
         "yahoo_symbol": "^NSEI",
         "constituents_file": "ind_nifty50list.csv",
@@ -35,6 +41,7 @@ INDEX_SETTINGS = {
     "Nifty Microcap 250": {
         "yahoo_symbol": "NIFTY_MICROCAP250.NS",
         "constituents_file": "ind_niftymicrocap250_list.csv",
+        "constituents_base_url": "https://nsearchives.nseindia.com/content/indices/",
     },
     "Nifty 100": {
         "yahoo_symbol": "^CNX100",
@@ -597,13 +604,42 @@ def run_yahoo_scan(
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def index_symbols(index_name):
-    filename = INDEX_SETTINGS[index_name]["constituents_file"]
-    url = f"https://www.niftyindices.com/IndexConstituent/{filename}"
+def symbols_from_constituents_file(filename, base_url):
+    url = f"{base_url}{filename}"
     response = requests.get(url, headers=UA, timeout=30)
     response.raise_for_status()
     symbols = pd.read_csv(io.StringIO(response.text))["Symbol"].str.strip()
     return set(symbols[symbols.ne("")].dropna())
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def index_symbols(index_name):
+    if index_name == ALL_NIFTY_STOCKS:
+        filenames = [
+            (
+                settings["constituents_file"],
+                settings.get(
+                    "constituents_base_url",
+                    "https://www.niftyindices.com/IndexConstituent/",
+                ),
+            )
+            for name, settings in INDEX_SETTINGS.items()
+            if name != ALL_NIFTY_STOCKS
+        ]
+        return set().union(
+            *(
+                symbols_from_constituents_file(filename, base_url)
+                for filename, base_url in filenames
+            )
+        )
+    settings = INDEX_SETTINGS[index_name]
+    return symbols_from_constituents_file(
+        settings["constituents_file"],
+        settings.get(
+            "constituents_base_url",
+            "https://www.niftyindices.com/IndexConstituent/",
+        ),
+    )
 
 
 def calc_n(index_name, timeframe, p1, p2, include_partial):
@@ -780,6 +816,9 @@ if st.button("Run scan", type="primary"):
             "last_day": last_day,
             "data_source": data_source,
             "index_label": index_label,
+            "benchmark_label": INDEX_SETTINGS[index_label].get(
+                "benchmark_label", index_label
+            ),
             "timeframe": timeframe,
             "p1": int(p1),
             "p2": int(p2),
@@ -835,6 +874,7 @@ if result:
     col3.metric(f"Last {result_timeframe.lower()} bar", str(result["last_day"]))
     st.caption(
         f"Index / universe: {result['index_label']} · "
+        f"RS benchmark: {result['benchmark_label']} · "
         f"N values: {result['data_source']} · Stock prices: Yahoo Finance"
     )
 
@@ -868,6 +908,7 @@ if result:
             info = {
                 "Run time": f"{datetime.now():%Y-%m-%d %H:%M}",
                 "Index / universe": result["index_label"],
+                "RS benchmark": result["benchmark_label"],
                 "Timeframe": result["timeframe"],
                 "RS period 1 (bars)": result["p1"],
                 "RS period 2 (bars)": result["p2"],

@@ -2,7 +2,9 @@
 
 A Streamlit web app that calculates two relative-strength ratios
 from the selected Nifty 50, Next 50, Midcap 100, Smallcap 100, Microcap 250,
-Nifty 100, Nifty 200, or Nifty 500 benchmark using Yahoo Finance data. Choose
+Nifty 100, Nifty 200, Nifty 500, or combined All supported Nifty stocks
+universe using Yahoo Finance data. The combined universe deduplicates all
+supported index constituents and uses Nifty 500 as its RS benchmark. Choose
 Daily, Weekly, or Monthly bars and
 adjust both RS lookback periods for that timeframe. The app scans the selected
 index's constituents directly from Yahoo Finance at the same timeframe; it no
@@ -38,8 +40,8 @@ Download `app-debug.apk` from the completed workflow's artifact and install it
 on the Android phone. The APK opens the hosted app; it requires internet access.
 
 This repository is public to support straightforward deployment. Yahoo
-Finance supplies index and stock prices at the selected timeframe. Nifty Indices supplies the
-constituent lists because Yahoo Finance does not provide an official
+Finance supplies index and stock prices at the selected timeframe. Nifty
+Indices supplies the constituent lists because Yahoo Finance does not provide an official
 constituent-list API. These services may change availability or behavior.
 Yahoo's fundamentals endpoint is unofficial and some companies may have
 missing values. Signals are technical screening results, not financial advice.
