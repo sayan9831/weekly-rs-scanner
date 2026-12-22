@@ -12,7 +12,30 @@ import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="Weekly RS Scanner", page_icon="📈", layout="wide")
+st.set_page_config(page_title="Weekly RS Scanner", page_icon="📈", layout="centered")
+st.markdown(
+    """
+    <style>
+    .block-container { max-width: 980px; padding: 1rem 1rem 2rem; }
+    [data-testid="stMetric"] {
+        border: 1px solid var(--secondary-background-color);
+        border-radius: 12px;
+        padding: .7rem .8rem;
+    }
+    div[data-testid="stButton"] > button {
+        width: 100%;
+        min-height: 2.8rem;
+        border-radius: 10px;
+        font-weight: 600;
+    }
+    @media (max-width: 640px) {
+        .block-container { padding: .7rem .65rem 1.5rem; }
+        h1 { font-size: 1.65rem; }
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 UA = {"User-Agent": "Mozilla/5.0"}
 ALL_NIFTY_STOCKS = "All supported Nifty stocks"
@@ -56,6 +79,11 @@ INDEX_SETTINGS = {
         "constituents_file": "ind_nifty500list.csv",
     },
 }
+COMPARISON_INDEX_NAMES = tuple(
+    index_name
+    for index_name in INDEX_SETTINGS
+    if index_name != ALL_NIFTY_STOCKS
+)
 TIMEFRAME_SETTINGS = {
     "Daily": {"interval": "1d", "p1": 80, "p2": 260},
     "Weekly": {"interval": "1wk", "p1": 16, "p2": 52},
@@ -402,6 +430,7 @@ def scan_stock(
     rsi_period,
     rsi_threshold,
     manual_n=None,
+    include_no_signal=False,
 ):
     minimum_history = max(
         p1,
@@ -432,7 +461,11 @@ def scan_stock(
         buy_condition = False
         rs1 = rs2 = None
         strength_n1 = strength_n2 = combined_strength = None
-        if index >= max(p1, p2) and period_index is not None:
+        if (
+            index >= max(p1, p2)
+            and period_index is not None
+            and period_index >= max(p1, p2)
+        ):
             benchmark_close = benchmark_rows[period_index][1]
             bench_n1 = benchmark_close / benchmark_rows[period_index - p1][1]
             bench_n2 = benchmark_close / benchmark_rows[period_index - p2][1]
@@ -447,8 +480,7 @@ def scan_stock(
             if strength_n1 is not None and strength_n2 is not None:
                 combined_strength = (strength_n1 + strength_n2) / 2
             if (
-                period_index >= max(p1, p2)
-                and ema_fast[index] is not None
+                ema_fast[index] is not None
                 and ema_slow[index] is not None
                 and trend[index] is not None
                 and rsi_values[index - 2] is not None
@@ -483,14 +515,17 @@ def scan_stock(
         elif active:
             signal = "HOLD"
         else:
-            latest = None
-            continue
+            if not include_no_signal:
+                latest = None
+                continue
+            signal = "NO SETUP"
 
         previous_close = bars[index - 1]["close"] if index else None
         latest = {
             "Signal": signal,
-            "Entry Price": sum(entries) / len(entries),
-            "Last Entry Price": entries[-1],
+            "BUY Setup": buy_condition,
+            "Entry Price": sum(entries) / len(entries) if entries else None,
+            "Last Entry Price": entries[-1] if entries else None,
             "Stop Loss": current_trend,
             "Supertrend": current_trend,
             "EMA Fast": ema_fast[index],
@@ -524,7 +559,15 @@ def rank_results(df):
     df["RS Rank"] = df["Combined RS Strength (%)"].rank(
         method="min", ascending=False
     ).astype("Int64")
-    signal_order = {"BUY": 0, "ADD": 1, "SELL": 2, "HOLD": 3}
+    signal_order = {
+        "BUY": 0,
+        "ADD": 1,
+        "HOLD": 2,
+        "SELL": 3,
+        "NO SETUP": 4,
+        "INSUFFICIENT HISTORY": 5,
+        "DATA ERROR": 6,
+    }
     df["_signal_order"] = df["Signal"].map(signal_order)
     return (
         df.sort_values(
@@ -534,6 +577,98 @@ def rank_results(df):
         )
         .drop(columns="_signal_order")
     )
+
+
+def run_index_comparison(
+    index_names,
+    benchmark_rows,
+    timeframe,
+    p1,
+    p2,
+    include_partial,
+    supertrend_period,
+    supertrend_multiplier,
+    ema_fast_period,
+    ema_slow_period,
+    rsi_period,
+    rsi_threshold,
+    manual_n=None,
+):
+    if not index_names:
+        raise RuntimeError("Select at least one index to compare.")
+    rows = []
+    failures = []
+    progress = st.progress(0, text="Comparing index signals...")
+
+    def compare_index(index_name):
+        symbol = INDEX_SETTINGS[index_name]["yahoo_symbol"]
+        bars, company = yahoo_period_bars(symbol, timeframe)
+        bars = confirmed_bars(bars, include_partial, timeframe)
+        match = scan_stock(
+            bars,
+            (index_name, company),
+            benchmark_rows,
+            timeframe,
+            p1,
+            p2,
+            supertrend_period,
+            supertrend_multiplier,
+            ema_fast_period,
+            ema_slow_period,
+            rsi_period,
+            rsi_threshold,
+            manual_n,
+            include_no_signal=True,
+        )
+        if match is None:
+            return {
+                "Symbol": index_name,
+                "Company": company,
+                "Signal": "INSUFFICIENT HISTORY",
+                "BUY Setup": False,
+                "Combined RS Strength (%)": None,
+                "% Change": None,
+                "Close": None,
+                "Last bar": None,
+                "Error": "Not enough data for the configured periods and indicators.",
+            }
+        return match
+
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        futures = {
+            executor.submit(compare_index, index_name): index_name
+            for index_name in index_names
+        }
+        completed = 0
+        for future in as_completed(futures):
+            index_name = futures[future]
+            completed += 1
+            try:
+                rows.append(future.result())
+            except Exception as exc:
+                failures.append(f"{index_name}: {exc}")
+                rows.append(
+                    {
+                        "Symbol": index_name,
+                        "Company": index_name,
+                        "Signal": "DATA ERROR",
+                        "BUY Setup": False,
+                        "Combined RS Strength (%)": None,
+                        "% Change": None,
+                        "Close": None,
+                        "Last bar": None,
+                        "Error": str(exc),
+                    }
+                )
+            progress.progress(
+                completed / len(index_names),
+                text=f"Comparing indices: {completed}/{len(index_names)}",
+            )
+    progress.empty()
+    result = pd.DataFrame(rows).rename(columns={"Symbol": "Index"})
+    result = result.drop(columns=["Company"], errors="ignore")
+    result = rank_results(result)
+    return result, failures
 
 
 def run_yahoo_scan(
@@ -605,6 +740,7 @@ def run_yahoo_scan(
         )
     columns = [
         "Signal",
+        "BUY Setup",
         "Symbol",
         "Company",
         "Entry Price",
@@ -701,9 +837,21 @@ def to_excel(df, info):
 
 
 st.sidebar.header("Settings")
-index_label = st.sidebar.selectbox(
-    "Index / stock universe", list(INDEX_SETTINGS)
+benchmark_index = st.sidebar.selectbox(
+    "RS benchmark index", COMPARISON_INDEX_NAMES, index=0
 )
+comparison_scope = st.sidebar.selectbox(
+    "Indices to compare",
+    ["All supported indices", "Choose indices"],
+)
+if comparison_scope == "All supported indices":
+    comparison_indices = list(COMPARISON_INDEX_NAMES)
+else:
+    comparison_indices = st.sidebar.multiselect(
+        "Select indices",
+        COMPARISON_INDEX_NAMES,
+        default=list(COMPARISON_INDEX_NAMES),
+    )
 timeframe = st.sidebar.selectbox("Timeframe", list(TIMEFRAME_SETTINGS))
 timeframe_settings = TIMEFRAME_SETTINGS[timeframe]
 p1 = st.sidebar.number_input(
@@ -802,95 +950,286 @@ if use_earnings_growth:
 
 st.title("📈 Nifty RS Scanner")
 st.caption(
-    "BUY, ADD, SELL, and HOLD signals for the selected Nifty index and "
-    "timeframe. Yahoo Finance supplies index and stock price data."
+    "Compare supported Nifty indices against a benchmark using your full BUY "
+    "setup, then scan all constituents of a qualifying index with the same rules."
 )
 with st.expander("Signal rules"):
     st.markdown(
-        f"- **BUY:** the supplied Pine Script's full {timeframe.lower()} setup becomes true.\n"
-        "- **ADD:** that buy setup triggers again while the inferred position is active.\n"
+        f"- **BUY:** the full {timeframe.lower()} setup becomes true: relative "
+        "strength exceeds the benchmark for both periods, price is above "
+        "Supertrend, EMA and RSI filters pass, and the candle rules match.\n"
+        "- **ADD:** the BUY setup triggers again while the inferred position is active.\n"
         f"- **SELL:** {timeframe.lower()} close falls below Supertrend "
         f"({supertrend_period}, {supertrend_multiplier:g}).\n"
         f"- BUY trend filter: EMA {ema_fast_period} > EMA {ema_slow_period}; "
         f"RSI ({rsi_period}) crosses above {rsi_threshold:g}.\n"
-        f"- **Strength:** each period compares the stock's return with the "
-        f"{INDEX_SETTINGS[index_label].get('benchmark_label', index_label)} "
-        "benchmark; combined strength is the equal-weight average of both "
-        "relative returns, with a higher score ranked first.\n"
-        f"- Entry is the signal-{timeframe.lower()} close; stop loss follows the current "
-        "Supertrend value.\n"
-        "- HOLD means the setup's inferred position remains active without a "
-        "new signal. Position state is reconstructed from the available "
-        "five-year history."
+        f"- **Strength:** stock/index relative strength is compared with "
+        f"{benchmark_index}; combined strength is the average of both RS-period "
+        "outperformance values.\n"
+        "- Entry is the signal-bar close; stop loss follows Supertrend."
     )
 
-if st.button("Run scan", type="primary"):
+st.subheader("Step 1 — compare indices against the benchmark")
+st.caption(
+    "Choose Nifty 50 or another index as the RS benchmark, then compare the "
+    "same BUY setup across all supported indices or a selected subset."
+)
+
+comparison_config = (
+    benchmark_index,
+    tuple(comparison_indices),
+    timeframe,
+    int(p1),
+    int(p2),
+    include_partial,
+    manual,
+    float(n1_manual),
+    float(n2_manual),
+    int(supertrend_period),
+    float(supertrend_multiplier),
+    int(ema_fast_period),
+    int(ema_slow_period),
+    int(rsi_period),
+    float(rsi_threshold),
+)
+
+if st.button("Compare indices", type="primary"):
+    st.session_state.pop("index_comparison", None)
+    st.session_state.pop("stock_result", None)
     if ema_fast_period >= ema_slow_period:
         st.error("Fast EMA period must be shorter than slow EMA period.")
-        st.stop()
-    st.session_state.pop("result", None)
-    try:
-        with st.spinner("Loading Yahoo Finance benchmark history..."):
-            calculated = calc_n(
-                index_label, timeframe, int(p1), int(p2), include_partial
-            )
-        if manual:
-            last_day, _, _, _, data_source, benchmark_rows = calculated
-            n1, n2 = n1_manual, n2_manual
-            data_source = f"{data_source} (manual N values)"
-        else:
-            last_day, _, n1, n2, data_source, benchmark_rows = calculated
-        result = {
-            "n1": n1,
-            "n2": n2,
-            "last_day": last_day,
-            "data_source": data_source,
-            "index_label": index_label,
-            "benchmark_label": INDEX_SETTINGS[index_label].get(
-                "benchmark_label", index_label
-            ),
-            "timeframe": timeframe,
-            "p1": int(p1),
-            "p2": int(p2),
-            "df": pd.DataFrame(),
-            "error": None,
-            "failures": [],
-        }
+    elif not comparison_indices:
+        st.error("Select at least one index to compare.")
+    else:
         try:
-            symbols = sorted(index_symbols(index_label))
-            df, failures = run_yahoo_scan(
-                symbols,
-                benchmark_rows,
-                timeframe,
-                int(p1),
-                int(p2),
-                include_partial,
-                int(supertrend_period),
-                float(supertrend_multiplier),
-                int(ema_fast_period),
-                int(ema_slow_period),
-                int(rsi_period),
-                float(rsi_threshold),
-                (float(n1), float(n2)) if manual else None,
+            with st.spinner("Loading Yahoo Finance benchmark history..."):
+                calculated = calc_n(
+                    benchmark_index, timeframe, int(p1), int(p2), include_partial
+                )
+            last_day, _, calculated_n1, calculated_n2, data_source, benchmark_rows = (
+                calculated
             )
-            df, fundamental_failures, missing_fundamentals = (
-                apply_fundamental_filters(df, fundamental_filters)
-            )
-            result["df"] = df
-            result["failures"] = failures
-            result["fundamental_failures"] = fundamental_failures
-            result["missing_fundamentals"] = missing_fundamentals
+            n1 = float(n1_manual) if manual else calculated_n1
+            n2 = float(n2_manual) if manual else calculated_n2
+            if manual:
+                data_source = f"{data_source} (manual N values)"
+            with st.spinner("Checking the BUY setup on each index..."):
+                comparison_df, failures = run_index_comparison(
+                    comparison_indices,
+                    benchmark_rows,
+                    timeframe,
+                    int(p1),
+                    int(p2),
+                    include_partial,
+                    int(supertrend_period),
+                    float(supertrend_multiplier),
+                    int(ema_fast_period),
+                    int(ema_slow_period),
+                    int(rsi_period),
+                    float(rsi_threshold),
+                    (n1, n2) if manual else None,
+                )
+            st.session_state["index_comparison"] = {
+                "config": comparison_config,
+                "benchmark_index": benchmark_index,
+                "benchmark_rows": benchmark_rows,
+                "data_source": data_source,
+                "last_day": last_day,
+                "n1": n1,
+                "n2": n2,
+                "timeframe": timeframe,
+                "p1": int(p1),
+                "p2": int(p2),
+                "df": comparison_df,
+                "failures": failures,
+            }
         except Exception as exc:
-            result["error"] = str(exc)
-        st.session_state["result"] = result
-    except Exception as exc:
-        st.error(
-            f"Could not calculate N values: {exc}  \n"
-            "Tick 'Type N1 and N2 myself' in the sidebar."
+            st.error(f"Could not compare indices: {exc}")
+
+comparison = st.session_state.get("index_comparison")
+if comparison and comparison["config"] != comparison_config:
+    st.warning("Settings changed. Compare indices again before scanning stocks.")
+elif comparison:
+    col1, col2, col3 = st.columns(3)
+    col1.metric("RS benchmark", comparison["benchmark_index"])
+    col2.metric(f"N1 ({comparison['p1']} {timeframe.lower()} bars)", f"{comparison['n1']:.4f}")
+    col3.metric(f"N2 ({comparison['p2']} {timeframe.lower()} bars)", f"{comparison['n2']:.4f}")
+    st.caption(
+        f"Last benchmark bar: {comparison['last_day']} · "
+        f"Benchmark data: {comparison['data_source']}"
+    )
+    st.subheader("Index comparison — full BUY setup")
+    comparison_df = comparison["df"]
+    display_columns = [
+        column
+        for column in (
+            "Index",
+            "Signal",
+            "BUY Setup",
+            "Combined RS Strength (%)",
+            "RS Rank",
+            "RS N1",
+            "RS N2",
+            "Close",
+            "Last bar",
+            "Error",
+        )
+        if column in comparison_df.columns
+    ]
+    index_display_df = comparison_df.sort_values(
+        "RS Rank", ascending=True, na_position="last"
+    )
+    for row in index_display_df.to_dict("records"):
+        rank = row.get("RS Rank")
+        score = row.get("Combined RS Strength (%)")
+        rank_label = f"#{int(rank)}" if pd.notna(rank) else "Unranked"
+        score_label = f"{float(score):+.2f}%" if pd.notna(score) else "N/A"
+        with st.container(border=True):
+            st.markdown(f"### {row['Index']} · {rank_label}")
+            signal_col, strength_col = st.columns(2)
+            signal_col.metric("Current signal", row["Signal"])
+            strength_col.metric("Combined RS strength", score_label)
+            if bool(row.get("BUY Setup")):
+                st.success("Matches the full BUY setup")
+            elif pd.notna(row.get("Error")):
+                st.error(row["Error"])
+            else:
+                st.caption("Does not currently match the full BUY setup")
+    with st.expander("Detailed index comparison table"):
+        st.dataframe(
+            index_display_df[display_columns],
+            width="stretch",
+            hide_index=True,
+        )
+    if comparison["failures"]:
+        st.warning(
+            f"Yahoo Finance could not compare {len(comparison['failures'])} index(es). "
+            "See the Error column for details."
         )
 
-result = st.session_state.get("result")
-if result:
+    matching = comparison_df[comparison_df["BUY Setup"].fillna(False)]
+    if not matching.empty:
+        selectable = matching.sort_values(
+            ["RS Rank", "Combined RS Strength (%)"],
+            ascending=[True, False],
+        )["Index"].tolist()
+        st.success(
+            f"{len(selectable)} index(es) match the full BUY setup. "
+            "Choose one to scan its constituents."
+        )
+    else:
+        selectable = comparison_df.loc[
+            ~comparison_df["Signal"].isin(
+                ["DATA ERROR", "INSUFFICIENT HISTORY"]
+            )
+        ].sort_values(
+            ["RS Rank", "Combined RS Strength (%)"],
+            ascending=[True, False],
+            na_position="last",
+        )["Index"].tolist()
+        st.info(
+            "No index currently matches every BUY rule. You can still select an "
+            "index by relative-strength rank and scan its constituents."
+        )
+
+    if selectable:
+        st.subheader("Step 2 — scan all stocks in the selected index")
+        st.caption(
+            "The complete BUY/ADD/SELL rules and current settings are applied "
+            "to every constituent of the selected index."
+        )
+        selected_index = st.selectbox(
+            "Strong index — scan all its stocks",
+            selectable,
+            key="selected_index_to_scan",
+        )
+        stock_config = (
+            comparison_config,
+            selected_index,
+            tuple(
+                sorted(
+                    (column, operator, float(threshold))
+                    for column, (operator, threshold) in fundamental_filters.items()
+                )
+            ),
+        )
+        if st.button("Scan all stocks in selected index", type="primary"):
+            st.session_state.pop("stock_result", None)
+            try:
+                symbols = sorted(index_symbols(selected_index))
+                stock_df, stock_failures = run_yahoo_scan(
+                    symbols,
+                    comparison["benchmark_rows"],
+                    timeframe,
+                    int(p1),
+                    int(p2),
+                    include_partial,
+                    int(supertrend_period),
+                    float(supertrend_multiplier),
+                    int(ema_fast_period),
+                    int(ema_slow_period),
+                    int(rsi_period),
+                    float(rsi_threshold),
+                    (comparison["n1"], comparison["n2"]) if manual else None,
+                )
+                stock_df, fundamental_failures, missing_fundamentals = (
+                    apply_fundamental_filters(stock_df, fundamental_filters)
+                )
+                st.session_state["stock_result"] = {
+                    "config": stock_config,
+                    "benchmark_index": comparison["benchmark_index"],
+                    "benchmark_label": comparison["benchmark_index"],
+                    "data_source": comparison["data_source"],
+                    "last_day": comparison["last_day"],
+                    "n1": comparison["n1"],
+                    "n2": comparison["n2"],
+                    "index_label": selected_index,
+                    "timeframe": timeframe,
+                    "p1": int(p1),
+                    "p2": int(p2),
+                    "df": stock_df,
+                    "error": None,
+                    "failures": stock_failures,
+                    "fundamental_failures": fundamental_failures,
+                    "missing_fundamentals": missing_fundamentals,
+                }
+            except Exception as exc:
+                st.session_state["stock_result"] = {
+                    "config": stock_config,
+                    "benchmark_index": comparison["benchmark_index"],
+                    "benchmark_label": comparison["benchmark_index"],
+                    "data_source": comparison["data_source"],
+                    "last_day": comparison["last_day"],
+                    "n1": comparison["n1"],
+                    "n2": comparison["n2"],
+                    "index_label": selected_index,
+                    "timeframe": timeframe,
+                    "p1": int(p1),
+                    "p2": int(p2),
+                    "df": pd.DataFrame(),
+                    "error": str(exc),
+                    "failures": [],
+                    "fundamental_failures": 0,
+                    "missing_fundamentals": 0,
+                }
+
+result = st.session_state.get("stock_result")
+if (
+    result
+    and comparison
+    and comparison["config"] == comparison_config
+    and result["config"]
+    == (
+        comparison_config,
+        st.session_state.get("selected_index_to_scan"),
+        tuple(
+            sorted(
+                (column, operator, float(threshold))
+                for column, (operator, threshold) in fundamental_filters.items()
+            )
+        ),
+    )
+):
     col1, col2, col3 = st.columns(3)
     result_timeframe = result["timeframe"]
     col1.metric(
@@ -934,7 +1273,46 @@ if result:
         if df.empty:
             st.info("No current signals or active inferred positions.")
         else:
-            st.dataframe(df, use_container_width=True, hide_index=True)
+            signal_counts = df["Signal"].value_counts()
+            summary_left, summary_right = st.columns(2)
+            summary_left.metric(
+                "BUY / ADD",
+                int(signal_counts.get("BUY", 0) + signal_counts.get("ADD", 0)),
+            )
+            summary_right.metric(
+                "SELL / HOLD",
+                int(signal_counts.get("SELL", 0) + signal_counts.get("HOLD", 0)),
+            )
+
+            def format_price(value):
+                return f"{float(value):.2f}" if pd.notna(value) else "N/A"
+
+            for row in df.head(25).to_dict("records"):
+                score = row.get("Combined RS Strength (%)")
+                rank = row.get("RS Rank")
+                score_text = f"{float(score):+.2f}%" if pd.notna(score) else "N/A"
+                rank_text = f"#{int(rank)}" if pd.notna(rank) else "N/A"
+                entry = row.get("Entry Price")
+                stop = row.get("Stop Loss")
+                close = row.get("Close")
+
+                with st.container(border=True):
+                    st.markdown(f"### {row['Symbol']} · {row['Signal']}")
+                    st.caption(row["Company"])
+                    strength_col, rank_col = st.columns(2)
+                    strength_col.metric("Combined RS strength", score_text)
+                    rank_col.metric("Strength rank", rank_text)
+                    st.caption(
+                        f"Entry {format_price(entry)} · Stop {format_price(stop)} · "
+                        f"Close {format_price(close)}"
+                    )
+            if len(df) > 25:
+                st.info(
+                    "Showing the top 25 signals here. Download the full list or "
+                    "open the detailed table below."
+                )
+            with st.expander("Full stock signal table"):
+                st.dataframe(df, width="stretch", hide_index=True)
             info = {
                 "Run time": f"{datetime.now():%Y-%m-%d %H:%M}",
                 "Index / universe": result["index_label"],

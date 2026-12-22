@@ -1,19 +1,21 @@
 # Weekly RS Scanner
 
-A Streamlit web app that calculates two relative-strength ratios
-from the selected Nifty 50, Next 50, Midcap 100, Smallcap 100, Microcap 250,
-Nifty 100, Nifty 200, Nifty 500, or combined All supported Nifty stocks
-universe using Yahoo Finance data. The combined universe deduplicates all
-supported index constituents and uses Nifty 500 as its RS benchmark. Choose
-Daily, Weekly, or Monthly bars and
-adjust both RS lookback periods for that timeframe. The app scans the selected
-index's constituents directly from Yahoo Finance at the same timeframe; it no
-longer depends on Chartink. It reports BUY, ADD, SELL, and inferred HOLD states
-with entry and Supertrend stop-loss prices. The sidebar also lets you change
-the Supertrend, EMA, and RSI periods/thresholds, and optionally apply market
-cap, P/E, ROE, debt/equity, revenue-growth, and earnings-growth filters.
-Results include each stock's relative strength over both RS periods, an
-equal-weight combined strength score, and a cross-list rank.
+A Streamlit web app that lets you select an RS benchmark (Nifty 50 by default),
+compare all supported Nifty indices—or a chosen subset—against it using the
+full BUY setup, then select a matching or strongest index and scan all its
+constituent stocks with the same conditions. Supported universes include Nifty
+50, Next 50, Midcap 100, Smallcap 100, Microcap 250, Nifty 100/200/500, and a
+deduplicated union of all supported constituents. The combined universe uses
+Nifty 500 as its RS benchmark.
+
+Choose Daily, Weekly, or Monthly bars and adjust both RS lookback periods for
+that timeframe. The app fetches index and stock prices from Yahoo Finance and
+does not depend on Chartink. It reports BUY, ADD, SELL, and inferred HOLD states
+with entry and Supertrend stop-loss prices. Stock results include relative
+strength over both RS periods, an equal-weight combined strength score, and a
+cross-list rank. The sidebar also lets you change Supertrend, EMA, and RSI
+periods/thresholds, and optionally apply market-cap, P/E, ROE, debt/equity,
+revenue-growth, and earnings-growth filters.
 
 Results can be downloaded as an Excel workbook or CSV for importing into
 Google Sheets.
@@ -38,8 +40,9 @@ streamlit run app.py
 
 Deploy the Streamlit app first. In GitHub, open **Actions → Build Android
 APK → Run workflow**, then enter the deployed `https://*.streamlit.app/` URL.
-Download `app-debug.apk` from the completed workflow's artifact and install it
-on the Android phone. The APK opens the hosted app; it requires internet access.
+Download `app-debug.apk` from the completed workflow's artifact, or use the
+latest APK under **Releases**, then install it on the Android phone. The APK is
+a mobile WebView for the hosted app and requires internet access.
 
 This repository is public to support straightforward deployment. Yahoo
 Finance supplies index and stock prices at the selected timeframe. Nifty
