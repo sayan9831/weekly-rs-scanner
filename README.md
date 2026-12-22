@@ -9,10 +9,11 @@ and you can deselect any index. Supported universes include Nifty
 deduplicated union of all supported constituents. The combined universe uses
 Nifty 500 as its RS benchmark.
 
-Choose Daily, Weekly, or Monthly bars and adjust both RS lookback periods for
-that timeframe. The app fetches index and stock prices from Yahoo Finance and
-does not depend on Chartink. Stock scans display only current BUY and ADD
-signals, with entry and Supertrend stop-loss prices. Choose a single supported
+Choose Weekly (the default), Daily, or Monthly bars and adjust both RS lookback
+periods for that timeframe. The app fetches index and stock prices from Yahoo
+Finance and does not depend on Chartink. Stock scans display only current BUY
+and ADD signals using the supplied Pine Script conditions. Entry is the
+qualifying candle's close and stop loss is its low. Choose a single supported
 Nifty index or scan the deduplicated combined universe of constituents across
 all supported indices.
 

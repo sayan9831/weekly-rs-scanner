@@ -527,7 +527,6 @@ def scan_stock(
     trend = supertrend(bars, supertrend_period, supertrend_multiplier)
 
     active = False
-    entries = []
     latest = None
     previous_buy_condition = False
 
@@ -581,12 +580,8 @@ def scan_stock(
         current_trend = trend[index]
         if active and current_trend is not None and bar["close"] < current_trend:
             active = False
-            entries = []
         if buy_signal:
             signal = "ADD" if active else "BUY"
-            if not active:
-                entries = []
-            entries.append(bar["close"])
             active = True
         elif include_no_signal:
             signal = "NO SETUP"
@@ -598,9 +593,9 @@ def scan_stock(
         latest = {
             "Signal": signal,
             "BUY Setup": buy_condition,
-            "Entry Price": sum(entries) / len(entries) if entries else None,
-            "Last Entry Price": entries[-1] if entries else None,
-            "Stop Loss": current_trend,
+            "Entry Price": bar["close"] if buy_signal else None,
+            "Last Entry Price": bar["close"] if buy_signal else None,
+            "Stop Loss": bar["low"] if buy_signal else None,
             "Supertrend": current_trend,
             "EMA Fast": ema_fast[index],
             "EMA Slow": ema_slow[index],
@@ -914,7 +909,11 @@ comparison_indices = st.sidebar.multiselect(
     default=list(COMPARISON_INDEX_NAMES),
     help="Each selected index is compared separately against the benchmark above.",
 )
-timeframe = st.sidebar.selectbox("Timeframe", list(TIMEFRAME_SETTINGS))
+timeframe = st.sidebar.selectbox(
+    "Timeframe",
+    list(TIMEFRAME_SETTINGS),
+    index=list(TIMEFRAME_SETTINGS).index("Weekly"),
+)
 timeframe_settings = TIMEFRAME_SETTINGS[timeframe]
 p1 = st.sidebar.number_input(
     f"RS period 1 ({timeframe.lower()} bars)",
@@ -1011,8 +1010,8 @@ with st.expander("Signal rules"):
         f"- **Strength:** stock/index relative strength is compared with "
         f"{benchmark_index}; combined strength is the average of both RS-period "
         "outperformance values.\n"
-        "- Only BUY and ADD signals are shown. Entry is the signal-bar close; "
-        "stop loss follows Supertrend."
+        "- Only BUY and ADD signals are shown. Entry is the qualifying candle "
+        "close and stop loss is that candle's low, matching the Pine script."
     )
 
 st.subheader("Step 1 — compare indices against the benchmark")
@@ -1341,8 +1340,8 @@ if (
                     strength_col.metric("Combined RS strength", score_text)
                     rank_col.metric("Strength rank", rank_text)
                     st.caption(
-                        f"Entry {format_price(entry)} · Stop {format_price(stop)} · "
-                        f"Close {format_price(close)}"
+                        f"Entry Price {format_price(entry)} · "
+                        f"Stop Loss {format_price(stop)} · Close {format_price(close)}"
                     )
             if len(df) > 25:
                 st.info(
