@@ -24,6 +24,18 @@ INDEX_SETTINGS = {
         "yahoo_symbol": "^NSMIDCP",
         "constituents_file": "ind_niftynext50list.csv",
     },
+    "Nifty Midcap 100": {
+        "yahoo_symbol": "^CNXMIDCAP",
+        "constituents_file": "ind_niftymidcap100list.csv",
+    },
+    "Nifty Smallcap 100": {
+        "yahoo_symbol": "^CNXSC",
+        "constituents_file": "ind_niftysmallcap100list.csv",
+    },
+    "Nifty Microcap 250": {
+        "yahoo_symbol": "NIFTY_MICROCAP250.NS",
+        "constituents_file": "ind_niftymicrocap250_list.csv",
+    },
     "Nifty 100": {
         "yahoo_symbol": "^CNX100",
         "constituents_file": "ind_nifty100list.csv",

@@ -1,8 +1,9 @@
 # Weekly RS Scanner
 
 A Streamlit web app that calculates two relative-strength ratios
-from the selected Nifty 50, Nifty Next 50, Nifty 100, Nifty 200, or Nifty 500
-benchmark using Yahoo Finance data. Choose Daily, Weekly, or Monthly bars and
+from the selected Nifty 50, Next 50, Midcap 100, Smallcap 100, Microcap 250,
+Nifty 100, Nifty 200, or Nifty 500 benchmark using Yahoo Finance data. Choose
+Daily, Weekly, or Monthly bars and
 adjust both RS lookback periods for that timeframe. The app scans the selected
 index's constituents directly from Yahoo Finance at the same timeframe; it no
 longer depends on Chartink. It reports BUY, ADD, SELL, and inferred HOLD states
