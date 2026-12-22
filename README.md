@@ -1,21 +1,25 @@
 # Weekly RS Scanner
 
 A Streamlit web app that lets you select an RS benchmark (Nifty 50 by default),
-compare all supported Nifty indices—or a chosen subset—against it using the
-full BUY setup, then select a matching or strongest index and scan all its
-constituent stocks with the same conditions. Supported universes include Nifty
+individually compare selected Nifty indices against it using the full BUY
+setup, then select a matching or strongest index and scan all its constituent
+stocks with the same conditions. Every supported index is selected by default,
+and you can deselect any index. Supported universes include Nifty
 50, Next 50, Midcap 100, Smallcap 100, Microcap 250, Nifty 100/200/500, and a
 deduplicated union of all supported constituents. The combined universe uses
 Nifty 500 as its RS benchmark.
 
 Choose Daily, Weekly, or Monthly bars and adjust both RS lookback periods for
 that timeframe. The app fetches index and stock prices from Yahoo Finance and
-does not depend on Chartink. It reports BUY, ADD, SELL, and inferred HOLD states
-with entry and Supertrend stop-loss prices. Stock results include relative
-strength over both RS periods, an equal-weight combined strength score, and a
-cross-list rank. The sidebar also lets you change Supertrend, EMA, and RSI
-periods/thresholds, and optionally apply market-cap, P/E, ROE, debt/equity,
-revenue-growth, and earnings-growth filters.
+does not depend on Chartink. Stock scans display only current BUY and ADD
+signals, with entry and Supertrend stop-loss prices. Choose a single supported
+Nifty index or scan the deduplicated combined universe of constituents across
+all supported indices.
+
+Stock results include relative strength over both RS periods, an equal-weight
+combined strength score, and a cross-list rank. The sidebar also lets you
+change Supertrend, EMA, and RSI periods/thresholds, and optionally apply
+market-cap, P/E, ROE, debt/equity, revenue-growth, and earnings-growth filters.
 Fundamental analysis is optional and can be toggled on or off. When enabled,
 filters support custom `>` / `<` conditions, including EPS, revenue, net income,
 and operating income, with Quarterly or Yearly statement data. Valuation and

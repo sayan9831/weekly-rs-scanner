@@ -580,20 +580,19 @@ def scan_stock(
         previous_buy_condition = buy_condition
         current_trend = trend[index]
         if active and current_trend is not None and bar["close"] < current_trend:
-            signal = "SELL"
-        elif buy_signal:
+            active = False
+            entries = []
+        if buy_signal:
             signal = "ADD" if active else "BUY"
             if not active:
                 entries = []
             entries.append(bar["close"])
             active = True
-        elif active:
-            signal = "HOLD"
-        else:
-            if not include_no_signal:
-                latest = None
-                continue
+        elif include_no_signal:
             signal = "NO SETUP"
+        else:
+            latest = None
+            continue
 
         previous_close = bars[index - 1]["close"] if index else None
         latest = {
@@ -619,10 +618,6 @@ def scan_stock(
             ),
             "Last bar": bar["date"].date(),
         }
-        if signal == "SELL":
-            active = False
-            entries = []
-
     if latest is None:
         return None
     return {"Symbol": company[0], "Company": company[1], **latest}
@@ -637,11 +632,9 @@ def rank_results(df):
     signal_order = {
         "BUY": 0,
         "ADD": 1,
-        "HOLD": 2,
-        "SELL": 3,
-        "NO SETUP": 4,
-        "INSUFFICIENT HISTORY": 5,
-        "DATA ERROR": 6,
+        "NO SETUP": 2,
+        "INSUFFICIENT HISTORY": 3,
+        "DATA ERROR": 4,
     }
     df["_signal_order"] = df["Signal"].map(signal_order)
     return (
@@ -915,18 +908,12 @@ st.sidebar.header("Settings")
 benchmark_index = st.sidebar.selectbox(
     "RS benchmark index", COMPARISON_INDEX_NAMES, index=0
 )
-comparison_scope = st.sidebar.selectbox(
-    "Indices to compare",
-    ["All supported indices", "Choose indices"],
+comparison_indices = st.sidebar.multiselect(
+    "Indices to compare individually",
+    COMPARISON_INDEX_NAMES,
+    default=list(COMPARISON_INDEX_NAMES),
+    help="Each selected index is compared separately against the benchmark above.",
 )
-if comparison_scope == "All supported indices":
-    comparison_indices = list(COMPARISON_INDEX_NAMES)
-else:
-    comparison_indices = st.sidebar.multiselect(
-        "Select indices",
-        COMPARISON_INDEX_NAMES,
-        default=list(COMPARISON_INDEX_NAMES),
-    )
 timeframe = st.sidebar.selectbox("Timeframe", list(TIMEFRAME_SETTINGS))
 timeframe_settings = TIMEFRAME_SETTINGS[timeframe]
 p1 = st.sidebar.number_input(
@@ -1019,14 +1006,13 @@ with st.expander("Signal rules"):
         "strength exceeds the benchmark for both periods, price is above "
         "Supertrend, EMA and RSI filters pass, and the candle rules match.\n"
         "- **ADD:** the BUY setup triggers again while the inferred position is active.\n"
-        f"- **SELL:** {timeframe.lower()} close falls below Supertrend "
-        f"({supertrend_period}, {supertrend_multiplier:g}).\n"
         f"- BUY trend filter: EMA {ema_fast_period} > EMA {ema_slow_period}; "
         f"RSI ({rsi_period}) crosses above {rsi_threshold:g}.\n"
         f"- **Strength:** stock/index relative strength is compared with "
         f"{benchmark_index}; combined strength is the average of both RS-period "
         "outperformance values.\n"
-        "- Entry is the signal-bar close; stop loss follows Supertrend."
+        "- Only BUY and ADD signals are shown. Entry is the signal-bar close; "
+        "stop loss follows Supertrend."
     )
 
 st.subheader("Step 1 — compare indices against the benchmark")
@@ -1192,14 +1178,16 @@ elif comparison:
             "index by relative-strength rank and scan its constituents."
         )
 
+    selectable = [ALL_NIFTY_STOCKS, *selectable]
     if selectable:
-        st.subheader("Step 2 — scan all stocks in the selected index")
+        st.subheader("Step 2 — scan stocks")
         st.caption(
-            "The complete BUY/ADD/SELL rules and current settings are applied "
-            "to every constituent of the selected index."
+            "Choose a single index or scan the deduplicated combined universe "
+            "across all supported Nifty indices. Only current BUY and ADD signals "
+            "are shown."
         )
         selected_index = st.selectbox(
-            "Strong index — scan all its stocks",
+            "Index or universe to scan",
             selectable,
             key="selected_index_to_scan",
         )
@@ -1209,7 +1197,7 @@ elif comparison:
             fundamental_period,
             tuple(sorted(fundamental_filters)),
         )
-        if st.button("Scan all stocks in selected index", type="primary"):
+        if st.button("Scan selected index or universe", type="primary"):
             st.session_state.pop("stock_result", None)
             try:
                 symbols = sorted(index_symbols(selected_index))
@@ -1325,20 +1313,14 @@ if (
                 "excluded."
             )
         df = result["df"]
-        st.subheader(f"{len(df)} current signals and active positions")
+        st.subheader(f"{len(df)} current BUY and ADD signals")
         if df.empty:
-            st.info("No current signals or active inferred positions.")
+            st.info("No current BUY or ADD signals match these settings.")
         else:
             signal_counts = df["Signal"].value_counts()
             summary_left, summary_right = st.columns(2)
-            summary_left.metric(
-                "BUY / ADD",
-                int(signal_counts.get("BUY", 0) + signal_counts.get("ADD", 0)),
-            )
-            summary_right.metric(
-                "SELL / HOLD",
-                int(signal_counts.get("SELL", 0) + signal_counts.get("HOLD", 0)),
-            )
+            summary_left.metric("BUY", int(signal_counts.get("BUY", 0)))
+            summary_right.metric("ADD", int(signal_counts.get("ADD", 0)))
 
             def format_price(value):
                 return f"{float(value):.2f}" if pd.notna(value) else "N/A"
@@ -1381,7 +1363,7 @@ if (
                 "N1": f"{result['n1']:.4f}",
                 "N2": f"{result['n2']:.4f}",
                 f"Last {result['timeframe'].lower()} bar": str(result["last_day"]),
-                "Setup": f"{result['timeframe']} RS BUY / ADD / SELL",
+                "Setup": f"{result['timeframe']} RS BUY / ADD",
                 "Supertrend ATR": int(supertrend_period),
                 "Supertrend multiplier": float(supertrend_multiplier),
                 "Fast EMA period": int(ema_fast_period),
