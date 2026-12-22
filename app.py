@@ -1,39 +1,68 @@
 import io
 import json
+import math
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 import pandas as pd
 import requests
 import streamlit as st
-from bs4 import BeautifulSoup
 
 st.set_page_config(page_title="Weekly RS Scanner", page_icon="📈", layout="wide")
 
-DEFAULT_FILTERS = """weekly close / [P1] weeks ago close > [N1]
-and weekly close / [P2] weeks ago close > [N2]
-and weekly close > weekly supertrend( 10 , 3 )
-and weekly ema( weekly close , 20 ) > weekly ema( weekly close , 50 )
-and 2 weeks ago weekly rsi( 3 ) <= 80
-and 1 week ago weekly rsi( 3 ) > 80
-and 1 week ago weekly close > 1 week ago weekly open
-and weekly close > weekly open
-and weekly close > 1 week ago weekly close"""
-
 UA = {"User-Agent": "Mozilla/5.0"}
+INDEX_SETTINGS = {
+    "Nifty 50": {
+        "yahoo_symbol": "^NSEI",
+        "constituents_file": "ind_nifty50list.csv",
+    },
+    "Nifty Next 50": {
+        "yahoo_symbol": "^NSMIDCP",
+        "constituents_file": "ind_niftynext50list.csv",
+    },
+    "Nifty 100": {
+        "yahoo_symbol": "^CNX100",
+        "constituents_file": "ind_nifty100list.csv",
+    },
+    "Nifty 200": {
+        "yahoo_symbol": "^CNX200",
+        "constituents_file": "ind_nifty200list.csv",
+    },
+    "Nifty 500": {
+        "yahoo_symbol": "^CRSLDX",
+        "constituents_file": "ind_nifty500list.csv",
+    },
+}
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def yahoo_weekly_closes(symbol):
+def yahoo_chart_payload(symbol):
     url = (
         "https://query1.finance.yahoo.com/v8/finance/chart/"
         + urllib.parse.quote(symbol)
         + "?range=5y&interval=1wk"
     )
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=30) as response:
-        payload = json.load(response)["chart"]
+    request = urllib.request.Request(url, headers=UA)
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return json.load(response)["chart"]
+        except urllib.error.HTTPError as exc:
+            if exc.code not in {429, 500, 502, 503, 504} or attempt == 2:
+                raise
+            time.sleep(2**attempt)
+        except (urllib.error.URLError, TimeoutError):
+            if attempt == 2:
+                raise
+            time.sleep(2**attempt)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def yahoo_weekly_closes(symbol):
+    payload = yahoo_chart_payload(symbol)
     if payload.get("error") or not payload.get("result"):
         raise RuntimeError(f"Yahoo Finance returned no weekly data for {symbol}.")
     result = payload["result"][0]
@@ -46,31 +75,489 @@ def yahoo_weekly_closes(symbol):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def weekly_closes(benchmark):
-    yahoo_symbol = "^NSEI" if benchmark == "NIFTY_50" else "^CRSLDX"
+def yahoo_weekly_bars(symbol):
+    payload = yahoo_chart_payload(symbol)
+    if payload.get("error") or not payload.get("result"):
+        raise RuntimeError(f"Yahoo Finance returned no weekly data for {symbol}.")
+    result = payload["result"][0]
+    quote = result["indicators"]["quote"][0]
+    bars = []
+    for timestamp, open_, high, low, close in zip(
+        result["timestamp"],
+        quote["open"],
+        quote["high"],
+        quote["low"],
+        quote["close"],
+    ):
+        if all(
+            value is not None and math.isfinite(value)
+            for value in (open_, high, low, close)
+        ):
+            bars.append(
+                {
+                    "date": datetime.fromtimestamp(timestamp),
+                    "open": float(open_),
+                    "high": float(high),
+                    "low": float(low),
+                    "close": float(close),
+                }
+            )
+    name = result.get("meta", {}).get("longName") or result.get("meta", {}).get(
+        "shortName", symbol
+    )
+    return bars, name
+
+
+FUNDAMENTAL_COLUMNS = [
+    "Market Cap (₹ Cr)",
+    "Trailing P/E",
+    "ROE (%)",
+    "Debt/Equity (%)",
+    "Revenue Growth (%)",
+    "Earnings Growth (%)",
+]
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def yahoo_fundamentals(symbol):
+    session = requests.Session()
+    session.headers.update(UA)
+    session.get("https://fc.yahoo.com", timeout=15)
+    crumb_response = session.get(
+        "https://query1.finance.yahoo.com/v1/test/getcrumb",
+        timeout=15,
+    )
+    crumb_response.raise_for_status()
+    crumb = crumb_response.text.strip()
+    if not crumb:
+        raise RuntimeError("Yahoo Finance did not provide an API session crumb.")
+
+    url = (
+        "https://query1.finance.yahoo.com/v10/finance/quoteSummary/"
+        + urllib.parse.quote(symbol)
+    )
+    response = session.get(
+        url,
+        params={
+            "modules": "price,summaryDetail,financialData",
+            "crumb": crumb,
+        },
+        timeout=20,
+    )
+    response.raise_for_status()
+    summary = response.json().get("quoteSummary", {})
+    if summary.get("error") or not summary.get("result"):
+        raise RuntimeError(
+            f"Yahoo Finance returned no fundamentals for {symbol}: "
+            f"{summary.get('error') or 'empty result'}"
+        )
+    return parse_yahoo_fundamentals(summary["result"][0])
+
+
+def parse_yahoo_fundamentals(result):
+    def raw(module, key):
+        value = result.get(module, {}).get(key)
+        if not isinstance(value, dict):
+            return None
+        value = value.get("raw")
+        try:
+            return float(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    market_cap = raw("price", "marketCap")
+    roe = raw("financialData", "returnOnEquity")
+    revenue_growth = raw("financialData", "revenueGrowth")
+    earnings_growth = raw("financialData", "earningsGrowth")
+    return {
+        "Market Cap (₹ Cr)": market_cap / 10_000_000 if market_cap is not None else None,
+        "Trailing P/E": raw("summaryDetail", "trailingPE"),
+        "ROE (%)": roe * 100 if roe is not None else None,
+        "Debt/Equity (%)": raw("financialData", "debtToEquity"),
+        "Revenue Growth (%)": revenue_growth * 100 if revenue_growth is not None else None,
+        "Earnings Growth (%)": earnings_growth * 100 if earnings_growth is not None else None,
+    }
+
+
+def apply_fundamental_filters(df, filters):
+    if df.empty or not filters:
+        return df, 0, 0
+
+    matches = []
+    failures = []
+    missing_count = 0
+    progress = st.progress(0, text="Loading Yahoo Finance fundamentals...")
+    completed = 0
+
+    def fetch(row):
+        return yahoo_fundamentals(f"{row['Symbol']}.NS")
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = {executor.submit(fetch, row): row for _, row in df.iterrows()}
+        for future in as_completed(futures):
+            row = futures[future]
+            completed += 1
+            try:
+                values = future.result()
+                missing = False
+                passes = True
+                for column, (operator, threshold) in filters.items():
+                    value = values[column]
+                    if value is None or not math.isfinite(value):
+                        missing = True
+                        passes = False
+                    elif column == "Trailing P/E" and value <= 0:
+                        passes = False
+                    elif operator == "min" and value < threshold:
+                        passes = False
+                    elif operator == "max" and value > threshold:
+                        passes = False
+                if missing:
+                    missing_count += 1
+                if passes:
+                    matches.append({**row.to_dict(), **values})
+            except Exception as exc:
+                failures.append(f"{row['Symbol']}: {exc}")
+            progress.progress(
+                completed / len(df),
+                text=f"Checking Yahoo Finance fundamentals: {completed}/{len(df)}",
+            )
+    progress.empty()
+    if failures and not matches and len(failures) == len(df):
+        raise RuntimeError(
+            "Yahoo Finance fundamentals could not be loaded. " + failures[0]
+        )
+    columns = list(df.columns) + FUNDAMENTAL_COLUMNS
+    return pd.DataFrame(matches, columns=columns), len(failures), missing_count
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def weekly_closes(index_name):
+    yahoo_symbol = INDEX_SETTINGS[index_name]["yahoo_symbol"]
     rows = yahoo_weekly_closes(yahoo_symbol)
     return rows, "Yahoo Finance"
 
 
+def ema(values, period):
+    if len(values) < period:
+        return []
+    output = [None] * (period - 1)
+    average = sum(values[:period]) / period
+    output.append(average)
+    multiplier = 2 / (period + 1)
+    for value in values[period:]:
+        average = value * multiplier + average * (1 - multiplier)
+        output.append(average)
+    return output
+
+
+def rsi(values, period):
+    if len(values) <= period:
+        return []
+    output = [None] * period
+    changes = [current - previous for previous, current in zip(values, values[1:])]
+    average_gain = sum(max(change, 0) for change in changes[:period]) / period
+    average_loss = sum(max(-change, 0) for change in changes[:period]) / period
+
+    def value(gain, loss):
+        if loss == 0:
+            return 100.0 if gain > 0 else 50.0
+        return 100 - 100 / (1 + gain / loss)
+
+    output.append(value(average_gain, average_loss))
+    for change in changes[period:]:
+        average_gain = (average_gain * (period - 1) + max(change, 0)) / period
+        average_loss = (average_loss * (period - 1) + max(-change, 0)) / period
+        output.append(value(average_gain, average_loss))
+    return output
+
+
+def supertrend(bars, period=10, multiplier=3):
+    if len(bars) < period:
+        return []
+    true_ranges = []
+    for index, bar in enumerate(bars):
+        if index == 0:
+            true_ranges.append(bar["high"] - bar["low"])
+        else:
+            previous_close = bars[index - 1]["close"]
+            true_ranges.append(
+                max(
+                    bar["high"] - bar["low"],
+                    abs(bar["high"] - previous_close),
+                    abs(bar["low"] - previous_close),
+                )
+            )
+
+    output = [None] * (period - 1)
+    atr = sum(true_ranges[:period]) / period
+    upper = (bars[period - 1]["high"] + bars[period - 1]["low"]) / 2 + multiplier * atr
+    lower = (bars[period - 1]["high"] + bars[period - 1]["low"]) / 2 - multiplier * atr
+    trend = lower if bars[period - 1]["close"] > upper else upper
+    output.append(trend)
+
+    for index in range(period, len(bars)):
+        atr = (atr * (period - 1) + true_ranges[index]) / period
+        midpoint = (bars[index]["high"] + bars[index]["low"]) / 2
+        basic_upper = midpoint + multiplier * atr
+        basic_lower = midpoint - multiplier * atr
+        previous_close = bars[index - 1]["close"]
+        previous_upper = upper
+        previous_lower = lower
+
+        upper = (
+            basic_upper
+            if basic_upper < previous_upper or previous_close > previous_upper
+            else previous_upper
+        )
+        lower = (
+            basic_lower
+            if basic_lower > previous_lower or previous_close < previous_lower
+            else previous_lower
+        )
+
+        if trend == previous_upper:
+            trend = upper if bars[index]["close"] <= upper else lower
+        else:
+            trend = lower if bars[index]["close"] >= lower else upper
+        output.append(trend)
+    return output
+
+
+def confirmed_rows(rows, include_partial):
+    if not include_partial and rows and datetime.now().weekday() < 5:
+        current_week = datetime.now().isocalendar()[:2]
+        if rows[-1][0].isocalendar()[:2] == current_week:
+            return rows[:-1]
+    return rows
+
+
+def scan_stock(
+    bars,
+    company,
+    benchmark_rows,
+    p1,
+    p2,
+    supertrend_period,
+    supertrend_multiplier,
+    ema_fast_period,
+    ema_slow_period,
+    rsi_period,
+    rsi_threshold,
+    manual_n=None,
+):
+    minimum_history = max(
+        p1,
+        p2,
+        supertrend_period,
+        ema_slow_period,
+        rsi_period + 2,
+    )
+    if len(bars) <= minimum_history:
+        return None
+    benchmark_by_week = {
+        row[0].isocalendar()[:2]: index
+        for index, row in enumerate(benchmark_rows)
+    }
+    closes = [bar["close"] for bar in bars]
+    ema_fast = ema(closes, ema_fast_period)
+    ema_slow = ema(closes, ema_slow_period)
+    rsi_values = rsi(closes, rsi_period)
+    trend = supertrend(bars, supertrend_period, supertrend_multiplier)
+
+    active = False
+    entries = []
+    latest = None
+    previous_buy_condition = False
+
+    for index, bar in enumerate(bars):
+        week_index = benchmark_by_week.get(bar["date"].isocalendar()[:2])
+        buy_condition = False
+        rs1 = rs2 = None
+        if index >= max(p1, p2) and week_index is not None:
+            benchmark_close = benchmark_rows[week_index][1]
+            bench_n1 = benchmark_close / benchmark_rows[week_index - p1][1]
+            bench_n2 = benchmark_close / benchmark_rows[week_index - p2][1]
+            if manual_n is not None and week_index == len(benchmark_rows) - 1:
+                bench_n1, bench_n2 = manual_n
+            rs1 = bar["close"] / closes[index - p1]
+            rs2 = bar["close"] / closes[index - p2]
+            if (
+                week_index >= max(p1, p2)
+                and ema_fast[index] is not None
+                and ema_slow[index] is not None
+                and trend[index] is not None
+                and rsi_values[index - 2] is not None
+                and rsi_values[index - 1] is not None
+            ):
+                previous = bars[index - 1]
+                buy_condition = all(
+                    (
+                        rs1 > bench_n1,
+                        rs2 > bench_n2,
+                        bar["close"] > trend[index],
+                        ema_fast[index] > ema_slow[index],
+                        rsi_values[index - 2] <= rsi_threshold,
+                        rsi_values[index - 1] > rsi_threshold,
+                        previous["close"] > previous["open"],
+                        bar["close"] > bar["open"],
+                        bar["close"] > previous["close"],
+                    )
+                )
+
+        buy_signal = buy_condition and not previous_buy_condition
+        previous_buy_condition = buy_condition
+        current_trend = trend[index]
+        if active and current_trend is not None and bar["close"] < current_trend:
+            signal = "SELL"
+        elif buy_signal:
+            signal = "ADD" if active else "BUY"
+            if not active:
+                entries = []
+            entries.append(bar["close"])
+            active = True
+        elif active:
+            signal = "HOLD"
+        else:
+            latest = None
+            continue
+
+        previous_close = bars[index - 1]["close"] if index else None
+        latest = {
+            "Signal": signal,
+            "Entry Price": sum(entries) / len(entries),
+            "Last Entry Price": entries[-1],
+            "Stop Loss": current_trend,
+            "Supertrend": current_trend,
+            "EMA Fast": ema_fast[index],
+            "EMA Slow": ema_slow[index],
+            "RSI": rsi_values[index],
+            "RS N1": rs1,
+            "RS N2": rs2,
+            "Close": bar["close"],
+            "% Change": (
+                (bar["close"] / previous_close - 1) * 100
+                if previous_close
+                else None
+            ),
+            "Last weekly bar": bar["date"].date(),
+        }
+        if signal == "SELL":
+            active = False
+            entries = []
+
+    if latest is None:
+        return None
+    return {"Symbol": company[0], "Company": company[1], **latest}
+
+
+def run_yahoo_scan(
+    symbols,
+    benchmark_rows,
+    p1,
+    p2,
+    include_partial,
+    supertrend_period,
+    supertrend_multiplier,
+    ema_fast_period,
+    ema_slow_period,
+    rsi_period,
+    rsi_threshold,
+    manual_n=None,
+):
+    if not symbols:
+        raise RuntimeError("The selected index constituent list is empty.")
+    matches = []
+    failures = []
+    progress = st.progress(0, text="Downloading weekly stock data from Yahoo Finance...")
+    completed = 0
+
+    def check_symbol(symbol):
+        bars, company = yahoo_weekly_bars(f"{symbol}.NS")
+        bars = confirmed_rows(bars, include_partial)
+        return scan_stock(
+            bars,
+            (symbol, company),
+            benchmark_rows,
+            p1,
+            p2,
+            supertrend_period,
+            supertrend_multiplier,
+            ema_fast_period,
+            ema_slow_period,
+            rsi_period,
+            rsi_threshold,
+            manual_n,
+        )
+
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        futures = {executor.submit(check_symbol, symbol): symbol for symbol in symbols}
+        for future in as_completed(futures):
+            symbol = futures[future]
+            completed += 1
+            try:
+                match = future.result()
+                if match is not None:
+                    matches.append(match)
+            except Exception as exc:
+                failures.append(f"{symbol}: {exc}")
+            progress.progress(
+                completed / len(symbols),
+                text=f"Checking Yahoo Finance weekly data: {completed}/{len(symbols)}",
+            )
+    progress.empty()
+    if failures and not matches and len(failures) == len(symbols):
+        raise RuntimeError(
+            "Yahoo Finance could not return usable data for this index's scan. "
+            + failures[0]
+        )
+    columns = [
+        "Signal",
+        "Symbol",
+        "Company",
+        "Entry Price",
+        "Last Entry Price",
+        "Stop Loss",
+        "Supertrend",
+        "EMA Fast",
+        "EMA Slow",
+        "RSI",
+        "Close",
+        "% Change",
+        "RS N1",
+        "RS N2",
+        "Last weekly bar",
+    ]
+    df = pd.DataFrame(matches, columns=columns)
+    if not df.empty:
+        signal_order = {"BUY": 0, "ADD": 1, "SELL": 2, "HOLD": 3}
+        df["_signal_order"] = df["Signal"].map(signal_order)
+        df = (
+            df.sort_values(
+                ["_signal_order", "% Change"],
+                ascending=[True, False],
+                ignore_index=True,
+            )
+            .drop(columns="_signal_order")
+        )
+    return df, failures
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
-def nifty500_symbols():
-    url = "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv"
+def index_symbols(index_name):
+    filename = INDEX_SETTINGS[index_name]["constituents_file"]
+    url = f"https://www.niftyindices.com/IndexConstituent/{filename}"
     response = requests.get(url, headers=UA, timeout=30)
     response.raise_for_status()
-    return set(pd.read_csv(io.StringIO(response.text))["Symbol"].str.strip())
+    symbols = pd.read_csv(io.StringIO(response.text))["Symbol"].str.strip()
+    return set(symbols[symbols.ne("")].dropna())
 
 
-def calc_n(benchmark, p1, p2, include_partial):
-    rows, data_source = weekly_closes(benchmark)
+def calc_n(index_name, p1, p2, include_partial):
+    rows, data_source = weekly_closes(index_name)
     if not rows:
         raise RuntimeError("No weekly history was returned for the benchmark index.")
-    today = datetime.now()
-    if (
-        rows[-1][0].isocalendar()[:2] == today.isocalendar()[:2]
-        and today.weekday() < 5
-        and not include_partial
-    ):
-        rows = rows[:-1]
+    rows = confirmed_rows(rows, include_partial)
     closes = [close for _, close in rows]
     if len(closes) < max(p1, p2) + 1:
         raise RuntimeError("Not enough weekly history for the index.")
@@ -80,39 +567,14 @@ def calc_n(benchmark, p1, p2, include_partial):
         closes[-1] / closes[-1 - p1],
         closes[-1] / closes[-1 - p2],
         data_source,
+        rows,
     )
-
-
-def run_chartink(clause):
-    session = requests.Session()
-    session.headers.update(UA)
-    page = session.get("https://chartink.com/screener/", timeout=30)
-    page.raise_for_status()
-    token = BeautifulSoup(page.text, "html.parser").select_one(
-        "meta[name='csrf-token']"
-    )
-    if token is None:
-        raise RuntimeError("Could not reach Chartink (it may be blocking this server).")
-    response = session.post(
-        "https://chartink.com/screener/process",
-        headers={"x-csrf-token": token["content"]},
-        data={"scan_clause": clause},
-        timeout=60,
-    )
-    response.raise_for_status()
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        raise RuntimeError("Chartink did not return valid JSON: " + response.text[:300]) from exc
-    if "data" not in payload:
-        raise RuntimeError("Chartink rejected the scan: " + str(payload)[:300])
-    return pd.DataFrame(payload["data"])
 
 
 def to_excel(df, info):
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-        df.to_excel(writer, sheet_name="Selected stocks", index=False)
+        df.to_excel(writer, sheet_name="Signals", index=False)
         pd.DataFrame(list(info.items()), columns=["Item", "Value"]).to_excel(
             writer, sheet_name="Scan info", index=False
         )
@@ -120,13 +582,19 @@ def to_excel(df, info):
 
 
 st.sidebar.header("Settings")
-bench_label = st.sidebar.selectbox(
-    "Benchmark index", ["Nifty 50", "Nifty 500"]
+index_label = st.sidebar.selectbox(
+    "Index / stock universe", list(INDEX_SETTINGS)
 )
-benchmark = "NIFTY_500" if bench_label == "Nifty 500" else "NIFTY_50"
 p1 = st.sidebar.number_input("RS period 1 (weeks)", 1, 200, 16)
 p2 = st.sidebar.number_input("RS period 2 (weeks)", 1, 300, 52)
-only500 = st.sidebar.checkbox("Keep only Nifty 500 stocks", True)
+supertrend_period = st.sidebar.number_input("Supertrend ATR period", 2, 50, 10)
+supertrend_multiplier = st.sidebar.number_input(
+    "Supertrend multiplier", 0.5, 10.0, 3.0, 0.1
+)
+ema_fast_period = st.sidebar.number_input("Fast EMA period", 2, 100, 20)
+ema_slow_period = st.sidebar.number_input("Slow EMA period", 3, 200, 50)
+rsi_period = st.sidebar.number_input("RSI period", 2, 50, 3)
+rsi_threshold = st.sidebar.number_input("RSI cross level", 1.0, 99.0, 80.0, 1.0)
 include_partial = st.sidebar.checkbox("Use the unfinished current week", False)
 manual = st.sidebar.checkbox("Type N1 and N2 myself")
 n1_manual = st.sidebar.number_input(
@@ -135,66 +603,133 @@ n1_manual = st.sidebar.number_input(
 n2_manual = st.sidebar.number_input(
     "N2", 0.0, 10.0, 1.0, 0.0001, format="%.4f", disabled=not manual
 )
+with st.sidebar.expander("Fundamental filters"):
+    use_market_cap = st.checkbox("Minimum market cap", False)
+    min_market_cap = st.number_input(
+        "Market cap minimum (₹ crore)",
+        0.0,
+        1_000_000.0,
+        1_000.0,
+        100.0,
+        disabled=not use_market_cap,
+    )
+    use_pe = st.checkbox("Maximum trailing P/E", False)
+    max_pe = st.number_input(
+        "Trailing P/E maximum", 0.0, 500.0, 40.0, 1.0, disabled=not use_pe
+    )
+    use_roe = st.checkbox("Minimum ROE", False)
+    min_roe = st.number_input(
+        "ROE minimum (%)", -100.0, 100.0, 10.0, 1.0, disabled=not use_roe
+    )
+    use_debt_equity = st.checkbox("Maximum debt/equity", False)
+    max_debt_equity = st.number_input(
+        "Debt/equity maximum (%)",
+        0.0,
+        10_000.0,
+        100.0,
+        10.0,
+        disabled=not use_debt_equity,
+    )
+    use_revenue_growth = st.checkbox("Minimum revenue growth", False)
+    min_revenue_growth = st.number_input(
+        "Revenue growth minimum (%)",
+        -100.0,
+        1_000.0,
+        0.0,
+        1.0,
+        disabled=not use_revenue_growth,
+    )
+    use_earnings_growth = st.checkbox("Minimum earnings growth", False)
+    min_earnings_growth = st.number_input(
+        "Earnings growth minimum (%)",
+        -100.0,
+        1_000.0,
+        0.0,
+        1.0,
+        disabled=not use_earnings_growth,
+    )
+
+fundamental_filters = {}
+if use_market_cap:
+    fundamental_filters["Market Cap (₹ Cr)"] = ("min", min_market_cap)
+if use_pe:
+    fundamental_filters["Trailing P/E"] = ("max", max_pe)
+if use_roe:
+    fundamental_filters["ROE (%)"] = ("min", min_roe)
+if use_debt_equity:
+    fundamental_filters["Debt/Equity (%)"] = ("max", max_debt_equity)
+if use_revenue_growth:
+    fundamental_filters["Revenue Growth (%)"] = ("min", min_revenue_growth)
+if use_earnings_growth:
+    fundamental_filters["Earnings Growth (%)"] = ("min", min_earnings_growth)
 
 st.title("📈 Weekly RS Scanner")
 st.caption(
-    "Buy-only weekly scan using Yahoo Finance benchmark data and Chartink. "
-    "Download selected stocks as an Excel file."
+    "Weekly BUY, ADD, SELL, and HOLD signals for the selected Nifty index. "
+    "Yahoo Finance supplies index and stock price data."
 )
-
-filters = DEFAULT_FILTERS
+with st.expander("Signal rules"):
+    st.markdown(
+        "- **BUY:** the supplied Pine Script's full weekly setup becomes true.\n"
+        "- **ADD:** that buy setup triggers again while the inferred position is active.\n"
+        f"- **SELL:** weekly close falls below Supertrend "
+        f"({supertrend_period}, {supertrend_multiplier:g}).\n"
+        f"- BUY trend filter: EMA {ema_fast_period} > EMA {ema_slow_period}; "
+        f"RSI ({rsi_period}) crosses above {rsi_threshold:g}.\n"
+        "- Entry is the signal-week close; stop loss follows the current "
+        "Supertrend value.\n"
+        "- HOLD means the setup's inferred position remains active without a "
+        "new signal. Position state is reconstructed from the available "
+        "five-year weekly history."
+    )
 
 if st.button("Run scan", type="primary"):
+    if ema_fast_period >= ema_slow_period:
+        st.error("Fast EMA period must be shorter than slow EMA period.")
+        st.stop()
     st.session_state.pop("result", None)
     try:
+        with st.spinner("Loading Yahoo Finance benchmark history..."):
+            calculated = calc_n(index_label, int(p1), int(p2), include_partial)
         if manual:
-            n1, n2, last_day, data_source = (
-                n1_manual,
-                n2_manual,
-                "manual",
-                "Manual",
-            )
+            last_day, _, _, _, data_source, benchmark_rows = calculated
+            n1, n2 = n1_manual, n2_manual
+            data_source = f"{data_source} (manual N values)"
         else:
-            with st.spinner("Calculating N values..."):
-                last_day, _, n1, n2, data_source = calc_n(
-                    benchmark, int(p1), int(p2), include_partial
-                )
-        body = (
-            filters.replace("[P1]", str(int(p1)))
-            .replace("[P2]", str(int(p2)))
-            .replace("[N1]", f"{n1:.4f}")
-            .replace("[N2]", f"{n2:.4f}")
-        )
-        clause = "( {cash} ( " + " ".join(body.split()) + " ) )"
+            last_day, _, n1, n2, data_source, benchmark_rows = calculated
         result = {
             "n1": n1,
             "n2": n2,
             "last_day": last_day,
-            "clause": clause,
             "data_source": data_source,
-            "df": None,
+            "index_label": index_label,
+            "df": pd.DataFrame(),
             "error": None,
+            "failures": [],
         }
         try:
-            with st.spinner("Running the scan on Chartink..."):
-                df = run_chartink(clause)
-            if only500 and not df.empty:
-                try:
-                    df = df[df["nsecode"].isin(nifty500_symbols())]
-                except Exception:
-                    st.warning(
-                        "Could not load the Nifty 500 list, so all results are shown."
-                    )
-            result["df"] = df.rename(
-                columns={
-                    "nsecode": "Symbol",
-                    "name": "Company",
-                    "per_chg": "% Change",
-                    "close": "Close",
-                    "volume": "Volume",
-                    "bsecode": "BSE Code",
-                }
+            symbols = sorted(index_symbols(index_label))
+            df, failures = run_yahoo_scan(
+                symbols,
+                benchmark_rows,
+                int(p1),
+                int(p2),
+                include_partial,
+                int(supertrend_period),
+                float(supertrend_multiplier),
+                int(ema_fast_period),
+                int(ema_slow_period),
+                int(rsi_period),
+                float(rsi_threshold),
+                (float(n1), float(n2)) if manual else None,
             )
+            df, fundamental_failures, missing_fundamentals = (
+                apply_fundamental_filters(df, fundamental_filters)
+            )
+            result["df"] = df
+            result["failures"] = failures
+            result["fundamental_failures"] = fundamental_failures
+            result["missing_fundamentals"] = missing_fundamentals
         except Exception as exc:
             result["error"] = str(exc)
         st.session_state["result"] = result
@@ -211,43 +746,75 @@ if result:
     col2.metric(f"N2 ({int(p2)} weeks)", f"{result['n2']:.4f}")
     col3.metric("Last weekly bar", str(result["last_day"]))
     st.caption(
-        f"Benchmark: {bench_label} · Live data source: {result['data_source']}"
+        f"Index / universe: {result['index_label']} · "
+        f"N values: {result['data_source']} · Stock prices: Yahoo Finance"
     )
-
-    with st.expander(
-        "Scan used (copy into chartink.com if needed)",
-        expanded=result["error"] is not None,
-    ):
-        st.code(result["clause"], language="text")
 
     if result["error"]:
         st.error(result["error"])
-    elif result["df"] is not None:
+    else:
+        if result["failures"]:
+            st.warning(
+                f"Yahoo Finance did not return data for "
+                f"{len(result['failures'])} constituent(s); the remaining stocks "
+                "were scanned."
+            )
+        if result.get("fundamental_failures"):
+            st.warning(
+                f"Yahoo Finance fundamentals were unavailable for "
+                f"{result['fundamental_failures']} stock(s); those stocks were "
+                "excluded while filters were enabled."
+            )
+        if result.get("missing_fundamentals"):
+            st.warning(
+                f"Required fundamentals were missing for "
+                f"{result['missing_fundamentals']} stock(s); those stocks were "
+                "excluded."
+            )
         df = result["df"]
-        st.subheader(f"{len(df)} stocks selected")
+        st.subheader(f"{len(df)} current signals and active positions")
         if df.empty:
-            st.info("No stocks match this week.")
+            st.info("No current signals or active inferred positions.")
         else:
             st.dataframe(df, use_container_width=True, hide_index=True)
             info = {
                 "Run time": f"{datetime.now():%Y-%m-%d %H:%M}",
-                "Benchmark": bench_label,
+                "Index / universe": result["index_label"],
                 "Data source": result["data_source"],
                 "N1": f"{result['n1']:.4f}",
                 "N2": f"{result['n2']:.4f}",
                 "Last weekly bar": str(result["last_day"]),
-                "Scan": result["clause"],
+                "Setup": "Weekly RS BUY / ADD / SELL",
+                "Supertrend ATR": int(supertrend_period),
+                "Supertrend multiplier": float(supertrend_multiplier),
+                "Fast EMA period": int(ema_fast_period),
+                "Slow EMA period": int(ema_slow_period),
+                "RSI period": int(rsi_period),
+                "RSI cross level": float(rsi_threshold),
+                "Fundamental filters": (
+                    ", ".join(
+                        f"{column} {operator} {threshold}"
+                        for column, (operator, threshold) in fundamental_filters.items()
+                    )
+                    or "None"
+                ),
             }
             st.download_button(
                 "⬇ Download Excel",
                 to_excel(df, info),
-                file_name=f"Weekly_buy_scan_{datetime.now():%Y-%m-%d}.xlsx",
+                file_name=f"Weekly_RS_signals_{datetime.now():%Y-%m-%d}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary",
+            )
+            st.download_button(
+                "Download CSV for Google Sheets",
+                df.to_csv(index=False).encode("utf-8-sig"),
+                file_name=f"Weekly_RS_signals_{datetime.now():%Y-%m-%d}.csv",
+                mime="text/csv",
             )
 
 st.divider()
 st.caption(
-    "Unofficial: uses the same request as the Chartink website and may break "
-    "if Chartink changes. For personal use only; not financial advice."
+    "Yahoo Finance supplies weekly index and stock prices. Constituent lists "
+    "come from Nifty Indices. Signals are for screening only, not financial advice."
 )

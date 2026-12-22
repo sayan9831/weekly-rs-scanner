@@ -1,9 +1,16 @@
 # Weekly RS Scanner
 
-A buy-only Streamlit web app that calculates two relative-strength ratios
-from the Nifty 50 or Nifty 500 benchmark using Yahoo Finance weekly data, runs
-the scan on Chartink, optionally keeps only Nifty 500 constituents, and lets
-you download results as an Excel file.
+A Streamlit web app that calculates two relative-strength ratios
+from the selected Nifty 50, Nifty Next 50, Nifty 100, Nifty 200, or Nifty 500
+benchmark using Yahoo Finance weekly data, and scans that index's constituents
+directly from Yahoo Finance weekly stock data. The scan no longer depends on
+Chartink. It reports BUY, ADD, SELL, and inferred HOLD states with entry and
+Supertrend stop-loss prices. The sidebar lets you select an index and change
+the Supertrend, EMA, and RSI periods/thresholds, and optionally apply market
+cap, P/E, ROE, debt/equity, revenue-growth, and earnings-growth filters.
+
+Results can be downloaded as an Excel workbook or CSV for importing into
+Google Sheets.
 
 ## Run locally
 
@@ -21,7 +28,9 @@ streamlit run app.py
 3. Select **Deploy**. Streamlit will provide the public app URL when the
    deployment is ready.
 
-This repository is public to support straightforward deployment. The app
-queries Yahoo Finance, Nifty Indices, and Chartink at runtime; these services
-may change availability or behavior. It scans buy conditions only. It is for
-personal use and is not financial advice.
+This repository is public to support straightforward deployment. Yahoo
+Finance supplies weekly index and stock prices. Nifty Indices supplies the
+constituent lists because Yahoo Finance does not provide an official
+constituent-list API. These services may change availability or behavior.
+Yahoo's fundamentals endpoint is unofficial and some companies may have
+missing values. Signals are technical screening results, not financial advice.
