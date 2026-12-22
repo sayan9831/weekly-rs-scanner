@@ -28,6 +28,13 @@ streamlit run app.py
 3. Select **Deploy**. Streamlit will provide the public app URL when the
    deployment is ready.
 
+## Build the Android APK
+
+Deploy the Streamlit app first. In GitHub, open **Actions → Build Android
+APK → Run workflow**, then enter the deployed `https://*.streamlit.app/` URL.
+Download `app-debug.apk` from the completed workflow's artifact and install it
+on the Android phone. The APK opens the hosted app; it requires internet access.
+
 This repository is public to support straightforward deployment. Yahoo
 Finance supplies weekly index and stock prices. Nifty Indices supplies the
 constituent lists because Yahoo Finance does not provide an official

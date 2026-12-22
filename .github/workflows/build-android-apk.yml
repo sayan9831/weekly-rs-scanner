@@ -1,0 +1,61 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_url:
+        description: Deployed Streamlit app URL
+        required: true
+        type: string
+        default: https://weekly-rs-scanner.streamlit.app/
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Validate deployed app URL
+        env:
+          APP_URL: ${{ inputs.app_url }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from urllib.parse import urlparse
+
+          url = urlparse(os.environ["APP_URL"])
+          if url.scheme != "https" or not url.hostname or not url.hostname.endswith(".streamlit.app"):
+              raise SystemExit("APP_URL must be an HTTPS Streamlit Community Cloud URL.")
+          PY
+
+      - name: Build debug APK
+        working-directory: android-app
+        env:
+          APP_URL: ${{ inputs.app_url }}
+        run: gradle --no-daemon assembleDebug "-PAPP_URL=${APP_URL}"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: weekly-rs-scanner-apk
+          path: android-app/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
