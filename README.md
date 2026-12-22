@@ -1,21 +1,21 @@
-# Weekly RS Scanner
+# Nifty RS Scanner
 
-A Streamlit web app that lets you select an RS benchmark (Nifty 50 by default),
-individually compare selected Nifty indices against it using the full BUY
-setup, then select a matching or strongest index and scan all its constituent
-stocks with the same conditions. Every supported index is selected by default,
-and you can deselect any index. Supported universes include Nifty
-50, Next 50, Midcap 100, Smallcap 100, Microcap 250, Nifty 100/200/500, and a
-deduplicated union of all supported constituents. The combined universe uses
-Nifty 500 as its RS benchmark.
+A Streamlit web app with Stock, Index, and Sector scanner modes. Stock mode
+scans all supported Nifty constituents by default, or a selected index's
+constituents. Index mode compares selected Nifty indices against an RS benchmark, then scans
+an index's constituents. Sector mode compares Nifty sector indices against the
+same benchmark.
+Supported stock universes include Nifty 50, Next 50, Midcap 100, Smallcap 100,
+Microcap 250, Nifty 100/200/500, and a deduplicated union of all supported
+constituents. The combined universe uses Nifty 500 as its RS benchmark.
 
-Choose Weekly (the default), Daily, or Monthly bars and adjust both RS lookback
-periods for that timeframe. The app fetches index and stock prices from Yahoo
-Finance and does not depend on Chartink. Stock scans display only current BUY
-and ADD signals using the supplied Pine Script conditions. Entry is the
-qualifying candle's close and stop loss is its low. Choose a single supported
-Nifty index or scan the deduplicated combined universe of constituents across
-all supported indices.
+Choose 15-minute, 30-minute, 60-minute, 240-minute, Daily, Weekly (the default),
+or Monthly bars and adjust both RS lookback periods for that timeframe. Yahoo
+Finance provides the price data; 240-minute bars are aggregated from hourly
+bars. Intraday history is limited by Yahoo Finance's availability. Stock scans
+display current BUY and ADD signals using the supplied Pine Script conditions.
+Entry is the qualifying candle's close and stop loss is its low. The app does
+not depend on Chartink.
 
 Each BUY rule can be switched on or off independently in the sidebar: both RS
 periods, Supertrend, EMA, RSI, and each candle condition. All are enabled by

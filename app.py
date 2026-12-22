@@ -12,7 +12,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="Weekly RS Scanner", page_icon="📈", layout="centered")
+st.set_page_config(page_title="Nifty RS Scanner", page_icon="📈", layout="centered")
 st.markdown(
     """
     <style>
@@ -79,15 +79,31 @@ INDEX_SETTINGS = {
         "constituents_file": "ind_nifty500list.csv",
     },
 }
+SECTOR_INDEX_SETTINGS = {
+    "Nifty Bank": {"yahoo_symbol": "^NSEBANK"},
+    "Nifty IT": {"yahoo_symbol": "^CNXIT"},
+    "Nifty Pharma": {"yahoo_symbol": "^CNXPHARMA"},
+    "Nifty Auto": {"yahoo_symbol": "^CNXAUTO"},
+    "Nifty FMCG": {"yahoo_symbol": "^CNXFMCG"},
+    "Nifty Metal": {"yahoo_symbol": "^CNXMETAL"},
+    "Nifty Realty": {"yahoo_symbol": "^CNXREALTY"},
+    "Nifty Energy": {"yahoo_symbol": "^CNXENERGY"},
+    "Nifty PSU Bank": {"yahoo_symbol": "^CNXPSUBANK"},
+}
+SECTOR_INDEX_NAMES = tuple(SECTOR_INDEX_SETTINGS)
 COMPARISON_INDEX_NAMES = tuple(
     index_name
     for index_name in INDEX_SETTINGS
     if index_name != ALL_NIFTY_STOCKS
 )
 TIMEFRAME_SETTINGS = {
-    "Daily": {"interval": "1d", "p1": 80, "p2": 260},
-    "Weekly": {"interval": "1wk", "p1": 16, "p2": 52},
-    "Monthly": {"interval": "1mo", "p1": 4, "p2": 12},
+    "15": {"interval": "15m", "range": "60d", "p1": 16, "p2": 52},
+    "30": {"interval": "30m", "range": "60d", "p1": 16, "p2": 52},
+    "60": {"interval": "60m", "range": "2y", "p1": 16, "p2": 52},
+    "240": {"interval": "60m", "range": "2y", "p1": 16, "p2": 52},
+    "Daily": {"interval": "1d", "range": "5y", "p1": 80, "p2": 260},
+    "Weekly": {"interval": "1wk", "range": "5y", "p1": 16, "p2": 52},
+    "Monthly": {"interval": "1mo", "range": "5y", "p1": 4, "p2": 12},
 }
 BUY_CONDITION_LABELS = {
     "rs1": "Relative strength N1",
@@ -103,10 +119,11 @@ BUY_CONDITION_DEFAULTS = {key: True for key in BUY_CONDITION_LABELS}
 
 
 def yahoo_chart_payload(symbol, timeframe):
+    settings = TIMEFRAME_SETTINGS[timeframe]
     url = (
         "https://query1.finance.yahoo.com/v8/finance/chart/"
         + urllib.parse.quote(symbol)
-        + f"?range=5y&interval={TIMEFRAME_SETTINGS[timeframe]['interval']}"
+        + f"?range={settings['range']}&interval={settings['interval']}"
     )
     request = urllib.request.Request(url, headers=UA)
     for attempt in range(3):
@@ -132,11 +149,17 @@ def yahoo_period_closes(symbol, timeframe):
         )
     result = payload["result"][0]
     closes = result["indicators"]["quote"][0]["close"]
-    return [
+    rows = [
         (datetime.fromtimestamp(timestamp), close)
         for timestamp, close in zip(result["timestamp"], closes)
         if close is not None
     ]
+    if timeframe == "240":
+        grouped = {}
+        for date, close in rows:
+            grouped[period_key(date, timeframe)] = (date, close)
+        rows = list(grouped.values())
+    return rows
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -169,6 +192,17 @@ def yahoo_period_bars(symbol, timeframe):
                     "close": float(close),
                 }
             )
+    if timeframe == "240":
+        grouped = {}
+        for bar in bars:
+            key = period_key(bar["date"], timeframe)
+            if key not in grouped:
+                grouped[key] = dict(bar)
+            else:
+                grouped[key]["high"] = max(grouped[key]["high"], bar["high"])
+                grouped[key]["low"] = min(grouped[key]["low"], bar["low"])
+                grouped[key]["close"] = bar["close"]
+        bars = list(grouped.values())
     name = result.get("meta", {}).get("longName") or result.get("meta", {}).get(
         "shortName", symbol
     )
@@ -375,7 +409,10 @@ def apply_fundamental_filters(df, filters, statement_period):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def period_closes(index_name, timeframe):
-    yahoo_symbol = INDEX_SETTINGS[index_name]["yahoo_symbol"]
+    settings = INDEX_SETTINGS.get(index_name, SECTOR_INDEX_SETTINGS.get(index_name))
+    if settings is None:
+        raise ValueError(f"Unknown index: {index_name}")
+    yahoo_symbol = settings["yahoo_symbol"]
     rows = yahoo_period_closes(yahoo_symbol, timeframe)
     return rows, "Yahoo Finance"
 
@@ -471,6 +508,9 @@ def supertrend(bars, period=10, multiplier=3):
 
 
 def period_key(date, timeframe):
+    if timeframe in {"15", "30", "60", "240"}:
+        minutes = int(timeframe)
+        return int(date.timestamp() // (minutes * 60))
     if timeframe == "Daily":
         return date.date()
     if timeframe == "Weekly":
@@ -480,9 +520,14 @@ def period_key(date, timeframe):
 
 def confirmed_rows(rows, include_partial, timeframe):
     today = datetime.now()
+    if not include_partial and rows and timeframe in {"15", "30", "60", "240"}:
+        bar_seconds = int(timeframe) * 60
+        if today.timestamp() < rows[-1][0].timestamp() + bar_seconds:
+            return rows[:-1]
     if (
         not include_partial
         and rows
+        and timeframe not in {"15", "30", "60", "240"}
         and today.weekday() < 5
         and period_key(rows[-1][0], timeframe) == period_key(today, timeframe)
     ):
@@ -492,9 +537,14 @@ def confirmed_rows(rows, include_partial, timeframe):
 
 def confirmed_bars(bars, include_partial, timeframe):
     today = datetime.now()
+    if not include_partial and bars and timeframe in {"15", "30", "60", "240"}:
+        bar_seconds = int(timeframe) * 60
+        if today.timestamp() < bars[-1]["date"].timestamp() + bar_seconds:
+            return bars[:-1]
     if (
         not include_partial
         and bars
+        and timeframe not in {"15", "30", "60", "240"}
         and today.weekday() < 5
         and period_key(bars[-1]["date"], timeframe) == period_key(today, timeframe)
     ):
@@ -698,7 +748,10 @@ def run_index_comparison(
     progress = st.progress(0, text="Comparing index signals...")
 
     def compare_index(index_name):
-        symbol = INDEX_SETTINGS[index_name]["yahoo_symbol"]
+        settings = INDEX_SETTINGS.get(index_name, SECTOR_INDEX_SETTINGS.get(index_name))
+        if settings is None:
+            raise ValueError(f"Unknown index: {index_name}")
+        symbol = settings["yahoo_symbol"]
         bars, company = yahoo_period_bars(symbol, timeframe)
         bars = confirmed_bars(bars, include_partial, timeframe)
         match = scan_stock(
@@ -937,6 +990,9 @@ def to_excel(df, info):
 
 
 st.sidebar.header("Settings")
+scan_mode = st.sidebar.selectbox(
+    "Scanner mode", ["Stock", "Index", "Sector"], index=0
+)
 benchmark_index = st.sidebar.selectbox(
     "RS benchmark index", COMPARISON_INDEX_NAMES, index=0
 )
@@ -945,6 +1001,20 @@ comparison_indices = st.sidebar.multiselect(
     COMPARISON_INDEX_NAMES,
     default=list(COMPARISON_INDEX_NAMES),
     help="Each selected index is compared separately against the benchmark above.",
+    disabled=scan_mode != "Index",
+)
+stock_universe = st.sidebar.selectbox(
+    "Stock universe",
+    [ALL_NIFTY_STOCKS, *COMPARISON_INDEX_NAMES],
+    index=0,
+    help="All supported Nifty constituents are included by default.",
+    disabled=scan_mode != "Stock",
+)
+sector_indices = st.sidebar.multiselect(
+    "Nifty sector indices",
+    SECTOR_INDEX_NAMES,
+    default=list(SECTOR_INDEX_NAMES),
+    disabled=scan_mode != "Sector",
 )
 timeframe = st.sidebar.selectbox(
     "Timeframe",
@@ -999,7 +1069,11 @@ with st.sidebar.expander("BUY indicator and condition switches"):
     if not any(buy_conditions.values()):
         st.warning("Enable at least one BUY condition.")
 with st.sidebar.expander("Fundamental filters"):
-    use_fundamentals = st.checkbox("Enable fundamental analysis (optional)", False)
+    use_fundamentals = st.checkbox(
+        "Enable fundamental analysis (optional)",
+        False,
+        disabled=scan_mode == "Sector",
+    )
     fundamental_period = st.selectbox(
         "Statement period",
         ["Quarterly", "Yearly"],
@@ -1045,8 +1119,8 @@ with st.sidebar.expander("Fundamental filters"):
 
 st.title("📈 Nifty RS Scanner")
 st.caption(
-    "Compare supported Nifty indices against a benchmark using your enabled BUY "
-    "conditions, then scan all constituents of a qualifying index with those rules."
+    "Scan all supported Nifty stocks, compare Nifty indices, or scan Nifty sector "
+    "indices using Yahoo Finance data and the enabled BUY conditions."
 )
 enabled_buy_conditions = ", ".join(
     label for key, label in BUY_CONDITION_LABELS.items() if buy_conditions[key]
@@ -1063,15 +1137,19 @@ with st.expander("Signal rules"):
         "close and stop loss is that candle's low, matching the Pine script."
     )
 
-st.subheader("Step 1 — compare indices against the benchmark")
-st.caption(
-    "Choose Nifty 50 or another index as the RS benchmark, then compare the "
-    "same BUY setup across all supported indices or a selected subset."
-)
+if scan_mode == "Index":
+    st.subheader("Compare indices against the benchmark")
+    st.caption(
+        "Choose Nifty 50 or another index as the RS benchmark, then compare the "
+        "same BUY setup across all supported indices or a selected subset."
+    )
 
 comparison_config = (
+    scan_mode,
     benchmark_index,
     tuple(comparison_indices),
+    stock_universe,
+    tuple(sector_indices),
     timeframe,
     int(p1),
     int(p2),
@@ -1088,7 +1166,7 @@ comparison_config = (
     tuple(sorted(buy_conditions.items())),
 )
 
-if st.button("Compare indices", type="primary"):
+if scan_mode == "Index" and st.button("Compare indices", type="primary"):
     st.session_state.pop("index_comparison", None)
     st.session_state.pop("stock_result", None)
     if ema_fast_period >= ema_slow_period:
@@ -1144,10 +1222,12 @@ if st.button("Compare indices", type="primary"):
         except Exception as exc:
             st.error(f"Could not compare indices: {exc}")
 
-comparison = st.session_state.get("index_comparison")
+comparison = (
+    st.session_state.get("index_comparison") if scan_mode == "Index" else None
+)
 if comparison and comparison["config"] != comparison_config:
     st.warning("Settings changed. Compare indices again before scanning stocks.")
-elif comparison:
+elif comparison and scan_mode == "Index":
     col1, col2, col3 = st.columns(3)
     col1.metric("RS benchmark", comparison["benchmark_index"])
     col2.metric(f"N1 ({comparison['p1']} {timeframe.lower()} bars)", f"{comparison['n1']:.4f}")
@@ -1314,18 +1394,169 @@ elif comparison:
                     "missing_fundamentals": 0,
                 }
 
+if scan_mode == "Stock":
+    st.subheader("Scan Nifty stocks")
+    st.caption(
+        "The default universe includes all constituents from the supported Nifty "
+        "indices. Choose one index to narrow the scan."
+    )
+    stock_config = (
+        comparison_config,
+        stock_universe,
+        fundamental_period,
+        tuple(sorted(fundamental_filters)),
+    )
+    if st.button("Scan stocks", type="primary"):
+        st.session_state.pop("stock_result", None)
+        if ema_fast_period >= ema_slow_period:
+            st.error("Fast EMA period must be shorter than slow EMA period.")
+        elif not any(buy_conditions.values()):
+            st.error("Enable at least one BUY condition.")
+        else:
+            try:
+                with st.spinner("Loading Yahoo Finance benchmark history..."):
+                    calculated = calc_n(
+                        benchmark_index, timeframe, int(p1), int(p2), include_partial
+                    )
+                last_day, _, calculated_n1, calculated_n2, data_source, benchmark_rows = (
+                    calculated
+                )
+                n1 = float(n1_manual) if manual else calculated_n1
+                n2 = float(n2_manual) if manual else calculated_n2
+                if manual:
+                    data_source = f"{data_source} (manual N values)"
+                symbols = sorted(index_symbols(stock_universe))
+                stock_df, stock_failures = run_yahoo_scan(
+                    symbols,
+                    benchmark_rows,
+                    timeframe,
+                    int(p1),
+                    int(p2),
+                    include_partial,
+                    int(supertrend_period),
+                    float(supertrend_multiplier),
+                    int(ema_fast_period),
+                    int(ema_slow_period),
+                    int(rsi_period),
+                    float(rsi_threshold),
+                    (n1, n2) if manual else None,
+                    buy_conditions,
+                )
+                stock_df, fundamental_failures, missing_fundamentals = (
+                    apply_fundamental_filters(
+                        stock_df, fundamental_filters, fundamental_period
+                    )
+                )
+                st.session_state["stock_result"] = {
+                    "config": stock_config,
+                    "benchmark_index": benchmark_index,
+                    "benchmark_label": benchmark_index,
+                    "data_source": data_source,
+                    "last_day": last_day,
+                    "n1": n1,
+                    "n2": n2,
+                    "index_label": stock_universe,
+                    "timeframe": timeframe,
+                    "fundamental_period": fundamental_period,
+                    "p1": int(p1),
+                    "p2": int(p2),
+                    "df": stock_df,
+                    "error": None,
+                    "failures": stock_failures,
+                    "fundamental_failures": fundamental_failures,
+                    "missing_fundamentals": missing_fundamentals,
+                }
+            except Exception as exc:
+                st.error(f"Could not scan stocks: {exc}")
+
+if scan_mode == "Sector":
+    st.subheader("Scan Nifty sector indices")
+    st.caption("Compare selected sector indices against the chosen RS benchmark.")
+    if st.button("Scan sectors", type="primary"):
+        if ema_fast_period >= ema_slow_period:
+            st.error("Fast EMA period must be shorter than slow EMA period.")
+        elif not sector_indices:
+            st.error("Select at least one sector index.")
+        elif not any(buy_conditions.values()):
+            st.error("Enable at least one BUY condition.")
+        else:
+            try:
+                with st.spinner("Loading Yahoo Finance benchmark history..."):
+                    calculated = calc_n(
+                        benchmark_index, timeframe, int(p1), int(p2), include_partial
+                    )
+                last_day, _, calculated_n1, calculated_n2, data_source, benchmark_rows = (
+                    calculated
+                )
+                n1 = float(n1_manual) if manual else calculated_n1
+                n2 = float(n2_manual) if manual else calculated_n2
+                if manual:
+                    data_source = f"{data_source} (manual N values)"
+                with st.spinner("Checking sector indices..."):
+                    sector_df, failures = run_index_comparison(
+                        sector_indices,
+                        benchmark_rows,
+                        timeframe,
+                        int(p1),
+                        int(p2),
+                        include_partial,
+                        int(supertrend_period),
+                        float(supertrend_multiplier),
+                        int(ema_fast_period),
+                        int(ema_slow_period),
+                        int(rsi_period),
+                        float(rsi_threshold),
+                        (n1, n2) if manual else None,
+                        buy_conditions,
+                    )
+                st.caption(
+                    f"Benchmark: {benchmark_index} · {timeframe} bars · "
+                    f"Latest confirmed bar: {last_day} · {data_source}"
+                )
+                for row in sector_df.to_dict("records"):
+                    score = row.get("Combined RS Strength (%)")
+                    score_text = f"{float(score):+.2f}%" if pd.notna(score) else "N/A"
+                    with st.container(border=True):
+                        st.markdown(f"### {row['Index']} · {row['Signal']}")
+                        first_col, second_col = st.columns(2)
+                        first_col.metric("Combined RS strength", score_text)
+                        second_col.metric(
+                            "Close",
+                            f"{float(row['Close']):.2f}"
+                            if pd.notna(row.get("Close"))
+                            else "N/A",
+                        )
+                        if bool(row.get("BUY Setup")):
+                            st.success("Matches the full BUY setup")
+                        elif row.get("Error"):
+                            st.error(row["Error"])
+                        else:
+                            st.caption("Does not currently match the full BUY setup")
+                if failures:
+                    st.warning(
+                        f"Yahoo Finance could not scan {len(failures)} sector index(es)."
+                    )
+            except Exception as exc:
+                st.error(f"Could not scan sector indices: {exc}")
+
 result = st.session_state.get("stock_result")
-if (
-    result
-    and comparison
-    and comparison["config"] == comparison_config
-    and result["config"]
-    == (
+if scan_mode == "Index":
+    result_config = (
         comparison_config,
         st.session_state.get("selected_index_to_scan"),
         fundamental_period,
         tuple(sorted(fundamental_filters)),
     )
+else:
+    result_config = (
+        comparison_config,
+        stock_universe,
+        fundamental_period,
+        tuple(sorted(fundamental_filters)),
+    )
+if (
+    result
+    and result["config"] == result_config
 ):
     col1, col2, col3 = st.columns(3)
     result_timeframe = result["timeframe"]

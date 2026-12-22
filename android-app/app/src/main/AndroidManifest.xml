@@ -3,7 +3,7 @@
 
     <application
         android:allowBackup="false"
-        android:label="Weekly RS Scanner"
+        android:label="Nifty RS Scanner"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:usesCleartextTraffic="false">
         <activity
