@@ -2,10 +2,11 @@
 
 A Streamlit web app that calculates two relative-strength ratios
 from the selected Nifty 50, Nifty Next 50, Nifty 100, Nifty 200, or Nifty 500
-benchmark using Yahoo Finance weekly data, and scans that index's constituents
-directly from Yahoo Finance weekly stock data. The scan no longer depends on
-Chartink. It reports BUY, ADD, SELL, and inferred HOLD states with entry and
-Supertrend stop-loss prices. The sidebar lets you select an index and change
+benchmark using Yahoo Finance data. Choose Daily, Weekly, or Monthly bars and
+adjust both RS lookback periods for that timeframe. The app scans the selected
+index's constituents directly from Yahoo Finance at the same timeframe; it no
+longer depends on Chartink. It reports BUY, ADD, SELL, and inferred HOLD states
+with entry and Supertrend stop-loss prices. The sidebar also lets you change
 the Supertrend, EMA, and RSI periods/thresholds, and optionally apply market
 cap, P/E, ROE, debt/equity, revenue-growth, and earnings-growth filters.
 
@@ -36,7 +37,7 @@ Download `app-debug.apk` from the completed workflow's artifact and install it
 on the Android phone. The APK opens the hosted app; it requires internet access.
 
 This repository is public to support straightforward deployment. Yahoo
-Finance supplies weekly index and stock prices. Nifty Indices supplies the
+Finance supplies index and stock prices at the selected timeframe. Nifty Indices supplies the
 constituent lists because Yahoo Finance does not provide an official
 constituent-list API. These services may change availability or behavior.
 Yahoo's fundamentals endpoint is unofficial and some companies may have

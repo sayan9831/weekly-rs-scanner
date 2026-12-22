@@ -37,13 +37,18 @@ INDEX_SETTINGS = {
         "constituents_file": "ind_nifty500list.csv",
     },
 }
+TIMEFRAME_SETTINGS = {
+    "Daily": {"interval": "1d", "p1": 80, "p2": 260},
+    "Weekly": {"interval": "1wk", "p1": 16, "p2": 52},
+    "Monthly": {"interval": "1mo", "p1": 4, "p2": 12},
+}
 
 
-def yahoo_chart_payload(symbol):
+def yahoo_chart_payload(symbol, timeframe):
     url = (
         "https://query1.finance.yahoo.com/v8/finance/chart/"
         + urllib.parse.quote(symbol)
-        + "?range=5y&interval=1wk"
+        + f"?range=5y&interval={TIMEFRAME_SETTINGS[timeframe]['interval']}"
     )
     request = urllib.request.Request(url, headers=UA)
     for attempt in range(3):
@@ -61,10 +66,12 @@ def yahoo_chart_payload(symbol):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def yahoo_weekly_closes(symbol):
-    payload = yahoo_chart_payload(symbol)
+def yahoo_period_closes(symbol, timeframe):
+    payload = yahoo_chart_payload(symbol, timeframe)
     if payload.get("error") or not payload.get("result"):
-        raise RuntimeError(f"Yahoo Finance returned no weekly data for {symbol}.")
+        raise RuntimeError(
+            f"Yahoo Finance returned no {timeframe.lower()} data for {symbol}."
+        )
     result = payload["result"][0]
     closes = result["indicators"]["quote"][0]["close"]
     return [
@@ -75,10 +82,12 @@ def yahoo_weekly_closes(symbol):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def yahoo_weekly_bars(symbol):
-    payload = yahoo_chart_payload(symbol)
+def yahoo_period_bars(symbol, timeframe):
+    payload = yahoo_chart_payload(symbol, timeframe)
     if payload.get("error") or not payload.get("result"):
-        raise RuntimeError(f"Yahoo Finance returned no weekly data for {symbol}.")
+        raise RuntimeError(
+            f"Yahoo Finance returned no {timeframe.lower()} data for {symbol}."
+        )
     result = payload["result"][0]
     quote = result["indicators"]["quote"][0]
     bars = []
@@ -232,9 +241,9 @@ def apply_fundamental_filters(df, filters):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def weekly_closes(index_name):
+def period_closes(index_name, timeframe):
     yahoo_symbol = INDEX_SETTINGS[index_name]["yahoo_symbol"]
-    rows = yahoo_weekly_closes(yahoo_symbol)
+    rows = yahoo_period_closes(yahoo_symbol, timeframe)
     return rows, "Yahoo Finance"
 
 
@@ -324,18 +333,43 @@ def supertrend(bars, period=10, multiplier=3):
     return output
 
 
-def confirmed_rows(rows, include_partial):
-    if not include_partial and rows and datetime.now().weekday() < 5:
-        current_week = datetime.now().isocalendar()[:2]
-        if rows[-1][0].isocalendar()[:2] == current_week:
-            return rows[:-1]
+def period_key(date, timeframe):
+    if timeframe == "Daily":
+        return date.date()
+    if timeframe == "Weekly":
+        return date.isocalendar()[:2]
+    return date.year, date.month
+
+
+def confirmed_rows(rows, include_partial, timeframe):
+    today = datetime.now()
+    if (
+        not include_partial
+        and rows
+        and today.weekday() < 5
+        and period_key(rows[-1][0], timeframe) == period_key(today, timeframe)
+    ):
+        return rows[:-1]
     return rows
+
+
+def confirmed_bars(bars, include_partial, timeframe):
+    today = datetime.now()
+    if (
+        not include_partial
+        and bars
+        and today.weekday() < 5
+        and period_key(bars[-1]["date"], timeframe) == period_key(today, timeframe)
+    ):
+        return bars[:-1]
+    return bars
 
 
 def scan_stock(
     bars,
     company,
     benchmark_rows,
+    timeframe,
     p1,
     p2,
     supertrend_period,
@@ -355,8 +389,8 @@ def scan_stock(
     )
     if len(bars) <= minimum_history:
         return None
-    benchmark_by_week = {
-        row[0].isocalendar()[:2]: index
+    benchmark_by_period = {
+        period_key(row[0], timeframe): index
         for index, row in enumerate(benchmark_rows)
     }
     closes = [bar["close"] for bar in bars]
@@ -371,19 +405,19 @@ def scan_stock(
     previous_buy_condition = False
 
     for index, bar in enumerate(bars):
-        week_index = benchmark_by_week.get(bar["date"].isocalendar()[:2])
+        period_index = benchmark_by_period.get(period_key(bar["date"], timeframe))
         buy_condition = False
         rs1 = rs2 = None
-        if index >= max(p1, p2) and week_index is not None:
-            benchmark_close = benchmark_rows[week_index][1]
-            bench_n1 = benchmark_close / benchmark_rows[week_index - p1][1]
-            bench_n2 = benchmark_close / benchmark_rows[week_index - p2][1]
-            if manual_n is not None and week_index == len(benchmark_rows) - 1:
+        if index >= max(p1, p2) and period_index is not None:
+            benchmark_close = benchmark_rows[period_index][1]
+            bench_n1 = benchmark_close / benchmark_rows[period_index - p1][1]
+            bench_n2 = benchmark_close / benchmark_rows[period_index - p2][1]
+            if manual_n is not None and period_index == len(benchmark_rows) - 1:
                 bench_n1, bench_n2 = manual_n
             rs1 = bar["close"] / closes[index - p1]
             rs2 = bar["close"] / closes[index - p2]
             if (
-                week_index >= max(p1, p2)
+                period_index >= max(p1, p2)
                 and ema_fast[index] is not None
                 and ema_slow[index] is not None
                 and trend[index] is not None
@@ -440,7 +474,7 @@ def scan_stock(
                 if previous_close
                 else None
             ),
-            "Last weekly bar": bar["date"].date(),
+            "Last bar": bar["date"].date(),
         }
         if signal == "SELL":
             active = False
@@ -454,6 +488,7 @@ def scan_stock(
 def run_yahoo_scan(
     symbols,
     benchmark_rows,
+    timeframe,
     p1,
     p2,
     include_partial,
@@ -469,16 +504,19 @@ def run_yahoo_scan(
         raise RuntimeError("The selected index constituent list is empty.")
     matches = []
     failures = []
-    progress = st.progress(0, text="Downloading weekly stock data from Yahoo Finance...")
+    progress = st.progress(
+        0, text=f"Downloading {timeframe.lower()} stock data from Yahoo Finance..."
+    )
     completed = 0
 
     def check_symbol(symbol):
-        bars, company = yahoo_weekly_bars(f"{symbol}.NS")
-        bars = confirmed_rows(bars, include_partial)
+        bars, company = yahoo_period_bars(f"{symbol}.NS", timeframe)
+        bars = confirmed_bars(bars, include_partial, timeframe)
         return scan_stock(
             bars,
             (symbol, company),
             benchmark_rows,
+            timeframe,
             p1,
             p2,
             supertrend_period,
@@ -503,7 +541,10 @@ def run_yahoo_scan(
                 failures.append(f"{symbol}: {exc}")
             progress.progress(
                 completed / len(symbols),
-                text=f"Checking Yahoo Finance weekly data: {completed}/{len(symbols)}",
+                text=(
+                    f"Checking Yahoo Finance {timeframe.lower()} data: "
+                    f"{completed}/{len(symbols)}"
+                ),
             )
     progress.empty()
     if failures and not matches and len(failures) == len(symbols):
@@ -526,7 +567,7 @@ def run_yahoo_scan(
         "% Change",
         "RS N1",
         "RS N2",
-        "Last weekly bar",
+        "Last bar",
     ]
     df = pd.DataFrame(matches, columns=columns)
     if not df.empty:
@@ -553,14 +594,18 @@ def index_symbols(index_name):
     return set(symbols[symbols.ne("")].dropna())
 
 
-def calc_n(index_name, p1, p2, include_partial):
-    rows, data_source = weekly_closes(index_name)
+def calc_n(index_name, timeframe, p1, p2, include_partial):
+    rows, data_source = period_closes(index_name, timeframe)
     if not rows:
-        raise RuntimeError("No weekly history was returned for the benchmark index.")
-    rows = confirmed_rows(rows, include_partial)
+        raise RuntimeError(
+            f"No {timeframe.lower()} history was returned for the benchmark index."
+        )
+    rows = confirmed_rows(rows, include_partial, timeframe)
     closes = [close for _, close in rows]
     if len(closes) < max(p1, p2) + 1:
-        raise RuntimeError("Not enough weekly history for the index.")
+        raise RuntimeError(
+            f"Not enough {timeframe.lower()} history for the index."
+        )
     return (
         rows[-1][0].date(),
         closes[-1],
@@ -585,8 +630,22 @@ st.sidebar.header("Settings")
 index_label = st.sidebar.selectbox(
     "Index / stock universe", list(INDEX_SETTINGS)
 )
-p1 = st.sidebar.number_input("RS period 1 (weeks)", 1, 200, 16)
-p2 = st.sidebar.number_input("RS period 2 (weeks)", 1, 300, 52)
+timeframe = st.sidebar.selectbox("Timeframe", list(TIMEFRAME_SETTINGS))
+timeframe_settings = TIMEFRAME_SETTINGS[timeframe]
+p1 = st.sidebar.number_input(
+    f"RS period 1 ({timeframe.lower()} bars)",
+    1,
+    200,
+    timeframe_settings["p1"],
+    key=f"rs_period_1_{timeframe}",
+)
+p2 = st.sidebar.number_input(
+    f"RS period 2 ({timeframe.lower()} bars)",
+    1,
+    300,
+    timeframe_settings["p2"],
+    key=f"rs_period_2_{timeframe}",
+)
 supertrend_period = st.sidebar.number_input("Supertrend ATR period", 2, 50, 10)
 supertrend_multiplier = st.sidebar.number_input(
     "Supertrend multiplier", 0.5, 10.0, 3.0, 0.1
@@ -595,7 +654,11 @@ ema_fast_period = st.sidebar.number_input("Fast EMA period", 2, 100, 20)
 ema_slow_period = st.sidebar.number_input("Slow EMA period", 3, 200, 50)
 rsi_period = st.sidebar.number_input("RSI period", 2, 50, 3)
 rsi_threshold = st.sidebar.number_input("RSI cross level", 1.0, 99.0, 80.0, 1.0)
-include_partial = st.sidebar.checkbox("Use the unfinished current week", False)
+include_partial = st.sidebar.checkbox(
+    f"Use the unfinished current {timeframe.lower()} bar",
+    False,
+    key=f"include_partial_{timeframe}",
+)
 manual = st.sidebar.checkbox("Type N1 and N2 myself")
 n1_manual = st.sidebar.number_input(
     "N1", 0.0, 10.0, 1.0, 0.0001, format="%.4f", disabled=not manual
@@ -663,24 +726,24 @@ if use_revenue_growth:
 if use_earnings_growth:
     fundamental_filters["Earnings Growth (%)"] = ("min", min_earnings_growth)
 
-st.title("📈 Weekly RS Scanner")
+st.title("📈 Nifty RS Scanner")
 st.caption(
-    "Weekly BUY, ADD, SELL, and HOLD signals for the selected Nifty index. "
-    "Yahoo Finance supplies index and stock price data."
+    "BUY, ADD, SELL, and HOLD signals for the selected Nifty index and "
+    "timeframe. Yahoo Finance supplies index and stock price data."
 )
 with st.expander("Signal rules"):
     st.markdown(
-        "- **BUY:** the supplied Pine Script's full weekly setup becomes true.\n"
+        f"- **BUY:** the supplied Pine Script's full {timeframe.lower()} setup becomes true.\n"
         "- **ADD:** that buy setup triggers again while the inferred position is active.\n"
-        f"- **SELL:** weekly close falls below Supertrend "
+        f"- **SELL:** {timeframe.lower()} close falls below Supertrend "
         f"({supertrend_period}, {supertrend_multiplier:g}).\n"
         f"- BUY trend filter: EMA {ema_fast_period} > EMA {ema_slow_period}; "
         f"RSI ({rsi_period}) crosses above {rsi_threshold:g}.\n"
-        "- Entry is the signal-week close; stop loss follows the current "
+        f"- Entry is the signal-{timeframe.lower()} close; stop loss follows the current "
         "Supertrend value.\n"
         "- HOLD means the setup's inferred position remains active without a "
         "new signal. Position state is reconstructed from the available "
-        "five-year weekly history."
+        "five-year history."
     )
 
 if st.button("Run scan", type="primary"):
@@ -690,7 +753,9 @@ if st.button("Run scan", type="primary"):
     st.session_state.pop("result", None)
     try:
         with st.spinner("Loading Yahoo Finance benchmark history..."):
-            calculated = calc_n(index_label, int(p1), int(p2), include_partial)
+            calculated = calc_n(
+                index_label, timeframe, int(p1), int(p2), include_partial
+            )
         if manual:
             last_day, _, _, _, data_source, benchmark_rows = calculated
             n1, n2 = n1_manual, n2_manual
@@ -703,6 +768,9 @@ if st.button("Run scan", type="primary"):
             "last_day": last_day,
             "data_source": data_source,
             "index_label": index_label,
+            "timeframe": timeframe,
+            "p1": int(p1),
+            "p2": int(p2),
             "df": pd.DataFrame(),
             "error": None,
             "failures": [],
@@ -712,6 +780,7 @@ if st.button("Run scan", type="primary"):
             df, failures = run_yahoo_scan(
                 symbols,
                 benchmark_rows,
+                timeframe,
                 int(p1),
                 int(p2),
                 include_partial,
@@ -742,9 +811,16 @@ if st.button("Run scan", type="primary"):
 result = st.session_state.get("result")
 if result:
     col1, col2, col3 = st.columns(3)
-    col1.metric(f"N1 ({int(p1)} weeks)", f"{result['n1']:.4f}")
-    col2.metric(f"N2 ({int(p2)} weeks)", f"{result['n2']:.4f}")
-    col3.metric("Last weekly bar", str(result["last_day"]))
+    result_timeframe = result["timeframe"]
+    col1.metric(
+        f"N1 ({result['p1']} {result_timeframe.lower()} bars)",
+        f"{result['n1']:.4f}",
+    )
+    col2.metric(
+        f"N2 ({result['p2']} {result_timeframe.lower()} bars)",
+        f"{result['n2']:.4f}",
+    )
+    col3.metric(f"Last {result_timeframe.lower()} bar", str(result["last_day"]))
     st.caption(
         f"Index / universe: {result['index_label']} · "
         f"N values: {result['data_source']} · Stock prices: Yahoo Finance"
@@ -780,11 +856,14 @@ if result:
             info = {
                 "Run time": f"{datetime.now():%Y-%m-%d %H:%M}",
                 "Index / universe": result["index_label"],
+                "Timeframe": result["timeframe"],
+                "RS period 1 (bars)": result["p1"],
+                "RS period 2 (bars)": result["p2"],
                 "Data source": result["data_source"],
                 "N1": f"{result['n1']:.4f}",
                 "N2": f"{result['n2']:.4f}",
-                "Last weekly bar": str(result["last_day"]),
-                "Setup": "Weekly RS BUY / ADD / SELL",
+                f"Last {result['timeframe'].lower()} bar": str(result["last_day"]),
+                "Setup": f"{result['timeframe']} RS BUY / ADD / SELL",
                 "Supertrend ATR": int(supertrend_period),
                 "Supertrend multiplier": float(supertrend_multiplier),
                 "Fast EMA period": int(ema_fast_period),
@@ -802,19 +881,20 @@ if result:
             st.download_button(
                 "⬇ Download Excel",
                 to_excel(df, info),
-                file_name=f"Weekly_RS_signals_{datetime.now():%Y-%m-%d}.xlsx",
+                file_name=f"{result['timeframe']}_RS_signals_{datetime.now():%Y-%m-%d}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary",
             )
             st.download_button(
                 "Download CSV for Google Sheets",
                 df.to_csv(index=False).encode("utf-8-sig"),
-                file_name=f"Weekly_RS_signals_{datetime.now():%Y-%m-%d}.csv",
+                file_name=f"{result['timeframe']}_RS_signals_{datetime.now():%Y-%m-%d}.csv",
                 mime="text/csv",
             )
 
 st.divider()
 st.caption(
-    "Yahoo Finance supplies weekly index and stock prices. Constituent lists "
+    "Yahoo Finance supplies index and stock prices at the selected timeframe. "
+    "Constituent lists "
     "come from Nifty Indices. Signals are for screening only, not financial advice."
 )
