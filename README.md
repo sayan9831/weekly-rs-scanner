@@ -12,6 +12,8 @@ longer depends on Chartink. It reports BUY, ADD, SELL, and inferred HOLD states
 with entry and Supertrend stop-loss prices. The sidebar also lets you change
 the Supertrend, EMA, and RSI periods/thresholds, and optionally apply market
 cap, P/E, ROE, debt/equity, revenue-growth, and earnings-growth filters.
+Results include each stock's relative strength over both RS periods, an
+equal-weight combined strength score, and a cross-list rank.
 
 Results can be downloaded as an Excel workbook or CSV for importing into
 Google Sheets.

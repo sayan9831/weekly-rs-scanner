@@ -300,6 +300,10 @@ def rsi(values, period):
     return output
 
 
+def relative_strength_pct(stock_return, benchmark_return):
+    return (stock_return / benchmark_return - 1) * 100
+
+
 def supertrend(bars, period=10, multiplier=3):
     if len(bars) < period:
         return []
@@ -427,6 +431,7 @@ def scan_stock(
         period_index = benchmark_by_period.get(period_key(bar["date"], timeframe))
         buy_condition = False
         rs1 = rs2 = None
+        strength_n1 = strength_n2 = combined_strength = None
         if index >= max(p1, p2) and period_index is not None:
             benchmark_close = benchmark_rows[period_index][1]
             bench_n1 = benchmark_close / benchmark_rows[period_index - p1][1]
@@ -435,6 +440,12 @@ def scan_stock(
                 bench_n1, bench_n2 = manual_n
             rs1 = bar["close"] / closes[index - p1]
             rs2 = bar["close"] / closes[index - p2]
+            if bench_n1 > 0:
+                strength_n1 = relative_strength_pct(rs1, bench_n1)
+            if bench_n2 > 0:
+                strength_n2 = relative_strength_pct(rs2, bench_n2)
+            if strength_n1 is not None and strength_n2 is not None:
+                combined_strength = (strength_n1 + strength_n2) / 2
             if (
                 period_index >= max(p1, p2)
                 and ema_fast[index] is not None
@@ -487,6 +498,9 @@ def scan_stock(
             "RSI": rsi_values[index],
             "RS N1": rs1,
             "RS N2": rs2,
+            "Relative Strength N1 (%)": strength_n1,
+            "Relative Strength N2 (%)": strength_n2,
+            "Combined RS Strength (%)": combined_strength,
             "Close": bar["close"],
             "% Change": (
                 (bar["close"] / previous_close - 1) * 100
@@ -502,6 +516,24 @@ def scan_stock(
     if latest is None:
         return None
     return {"Symbol": company[0], "Company": company[1], **latest}
+
+
+def rank_results(df):
+    if df.empty:
+        return df
+    df["RS Rank"] = df["Combined RS Strength (%)"].rank(
+        method="min", ascending=False
+    ).astype("Int64")
+    signal_order = {"BUY": 0, "ADD": 1, "SELL": 2, "HOLD": 3}
+    df["_signal_order"] = df["Signal"].map(signal_order)
+    return (
+        df.sort_values(
+            ["_signal_order", "RS Rank", "% Change"],
+            ascending=[True, True, False],
+            ignore_index=True,
+        )
+        .drop(columns="_signal_order")
+    )
 
 
 def run_yahoo_scan(
@@ -582,24 +614,18 @@ def run_yahoo_scan(
         "EMA Fast",
         "EMA Slow",
         "RSI",
-        "Close",
-        "% Change",
         "RS N1",
         "RS N2",
+        "Relative Strength N1 (%)",
+        "Relative Strength N2 (%)",
+        "Combined RS Strength (%)",
+        "RS Rank",
+        "Close",
+        "% Change",
         "Last bar",
     ]
     df = pd.DataFrame(matches, columns=columns)
-    if not df.empty:
-        signal_order = {"BUY": 0, "ADD": 1, "SELL": 2, "HOLD": 3}
-        df["_signal_order"] = df["Signal"].map(signal_order)
-        df = (
-            df.sort_values(
-                ["_signal_order", "% Change"],
-                ascending=[True, False],
-                ignore_index=True,
-            )
-            .drop(columns="_signal_order")
-        )
+    df = rank_results(df)
     return df, failures
 
 
@@ -787,6 +813,10 @@ with st.expander("Signal rules"):
         f"({supertrend_period}, {supertrend_multiplier:g}).\n"
         f"- BUY trend filter: EMA {ema_fast_period} > EMA {ema_slow_period}; "
         f"RSI ({rsi_period}) crosses above {rsi_threshold:g}.\n"
+        f"- **Strength:** each period compares the stock's return with the "
+        f"{INDEX_SETTINGS[index_label].get('benchmark_label', index_label)} "
+        "benchmark; combined strength is the equal-weight average of both "
+        "relative returns, with a higher score ranked first.\n"
         f"- Entry is the signal-{timeframe.lower()} close; stop loss follows the current "
         "Supertrend value.\n"
         "- HOLD means the setup's inferred position remains active without a "
