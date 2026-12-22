@@ -89,6 +89,17 @@ TIMEFRAME_SETTINGS = {
     "Weekly": {"interval": "1wk", "p1": 16, "p2": 52},
     "Monthly": {"interval": "1mo", "p1": 4, "p2": 12},
 }
+BUY_CONDITION_LABELS = {
+    "rs1": "Relative strength N1",
+    "rs2": "Relative strength N2",
+    "supertrend": "Price above Supertrend",
+    "ema": "Fast EMA above slow EMA",
+    "rsi": "RSI crosses above threshold",
+    "previous_bullish": "Previous candle is bullish",
+    "current_bullish": "Current candle is bullish",
+    "higher_close": "Current close above previous close",
+}
+BUY_CONDITION_DEFAULTS = {key: True for key in BUY_CONDITION_LABELS}
 
 
 def yahoo_chart_payload(symbol, timeframe):
@@ -506,7 +517,15 @@ def scan_stock(
     rsi_threshold,
     manual_n=None,
     include_no_signal=False,
+    buy_conditions=None,
 ):
+    condition_flags = {
+        **BUY_CONDITION_DEFAULTS,
+        **(buy_conditions or {}),
+    }
+    if not any(condition_flags.values()):
+        raise ValueError("Enable at least one BUY condition.")
+
     minimum_history = max(
         p1,
         p2,
@@ -553,32 +572,46 @@ def scan_stock(
                 strength_n2 = relative_strength_pct(rs2, bench_n2)
             if strength_n1 is not None and strength_n2 is not None:
                 combined_strength = (strength_n1 + strength_n2) / 2
-            if (
-                ema_fast[index] is not None
-                and ema_slow[index] is not None
-                and trend[index] is not None
-                and rsi_values[index - 2] is not None
-                and rsi_values[index - 1] is not None
-            ):
-                previous = bars[index - 1]
-                buy_condition = all(
-                    (
-                        rs1 > bench_n1,
-                        rs2 > bench_n2,
-                        bar["close"] > trend[index],
-                        ema_fast[index] > ema_slow[index],
-                        rsi_values[index - 2] <= rsi_threshold,
-                        rsi_values[index - 1] > rsi_threshold,
-                        previous["close"] > previous["open"],
-                        bar["close"] > bar["open"],
-                        bar["close"] > previous["close"],
-                    )
+            previous = bars[index - 1]
+            checks = []
+            if condition_flags["rs1"]:
+                checks.append(rs1 is not None and bench_n1 > 0 and rs1 > bench_n1)
+            if condition_flags["rs2"]:
+                checks.append(rs2 is not None and bench_n2 > 0 and rs2 > bench_n2)
+            if condition_flags["supertrend"]:
+                checks.append(
+                    trend[index] is not None and bar["close"] > trend[index]
                 )
+            if condition_flags["ema"]:
+                checks.append(
+                    ema_fast[index] is not None
+                    and ema_slow[index] is not None
+                    and ema_fast[index] > ema_slow[index]
+                )
+            if condition_flags["rsi"]:
+                checks.append(
+                    rsi_values[index - 2] is not None
+                    and rsi_values[index - 1] is not None
+                    and rsi_values[index - 2] <= rsi_threshold
+                    and rsi_values[index - 1] > rsi_threshold
+                )
+            if condition_flags["previous_bullish"]:
+                checks.append(previous["close"] > previous["open"])
+            if condition_flags["current_bullish"]:
+                checks.append(bar["close"] > bar["open"])
+            if condition_flags["higher_close"]:
+                checks.append(bar["close"] > previous["close"])
+            buy_condition = all(checks)
 
         buy_signal = buy_condition and not previous_buy_condition
         previous_buy_condition = buy_condition
         current_trend = trend[index]
-        if active and current_trend is not None and bar["close"] < current_trend:
+        if (
+            condition_flags["supertrend"]
+            and active
+            and current_trend is not None
+            and bar["close"] < current_trend
+        ):
             active = False
         if buy_signal:
             signal = "ADD" if active else "BUY"
@@ -656,6 +689,7 @@ def run_index_comparison(
     rsi_period,
     rsi_threshold,
     manual_n=None,
+    buy_conditions=None,
 ):
     if not index_names:
         raise RuntimeError("Select at least one index to compare.")
@@ -682,6 +716,7 @@ def run_index_comparison(
             rsi_threshold,
             manual_n,
             include_no_signal=True,
+            buy_conditions=buy_conditions,
         )
         if match is None:
             return {
@@ -748,6 +783,7 @@ def run_yahoo_scan(
     rsi_period,
     rsi_threshold,
     manual_n=None,
+    buy_conditions=None,
 ):
     if not symbols:
         raise RuntimeError("The selected index constituent list is empty.")
@@ -775,6 +811,7 @@ def run_yahoo_scan(
             rsi_period,
             rsi_threshold,
             manual_n,
+            buy_conditions=buy_conditions,
         )
 
     with ThreadPoolExecutor(max_workers=5) as executor:
@@ -949,6 +986,18 @@ n1_manual = st.sidebar.number_input(
 n2_manual = st.sidebar.number_input(
     "N2", 0.0, 10.0, 1.0, 0.0001, format="%.4f", disabled=not manual
 )
+with st.sidebar.expander("BUY indicator and condition switches"):
+    st.caption("Toggle each rule independently. All are enabled by default.")
+    buy_conditions = {
+        key: st.checkbox(
+            label,
+            value=BUY_CONDITION_DEFAULTS[key],
+            key=f"buy_condition_{key}",
+        )
+        for key, label in BUY_CONDITION_LABELS.items()
+    }
+    if not any(buy_conditions.values()):
+        st.warning("Enable at least one BUY condition.")
 with st.sidebar.expander("Fundamental filters"):
     use_fundamentals = st.checkbox("Enable fundamental analysis (optional)", False)
     fundamental_period = st.selectbox(
@@ -996,20 +1045,20 @@ with st.sidebar.expander("Fundamental filters"):
 
 st.title("📈 Nifty RS Scanner")
 st.caption(
-    "Compare supported Nifty indices against a benchmark using your full BUY "
-    "setup, then scan all constituents of a qualifying index with the same rules."
+    "Compare supported Nifty indices against a benchmark using your enabled BUY "
+    "conditions, then scan all constituents of a qualifying index with those rules."
+)
+enabled_buy_conditions = ", ".join(
+    label for key, label in BUY_CONDITION_LABELS.items() if buy_conditions[key]
 )
 with st.expander("Signal rules"):
     st.markdown(
-        f"- **BUY:** the full {timeframe.lower()} setup becomes true: relative "
-        "strength exceeds the benchmark for both periods, price is above "
-        "Supertrend, EMA and RSI filters pass, and the candle rules match.\n"
+        f"- **BUY:** all enabled conditions pass: {enabled_buy_conditions}.\n"
         "- **ADD:** the BUY setup triggers again while the inferred position is active.\n"
-        f"- BUY trend filter: EMA {ema_fast_period} > EMA {ema_slow_period}; "
-        f"RSI ({rsi_period}) crosses above {rsi_threshold:g}.\n"
         f"- **Strength:** stock/index relative strength is compared with "
         f"{benchmark_index}; combined strength is the average of both RS-period "
         "outperformance values.\n"
+        "- Individual BUY conditions can be switched on or off in Settings.\n"
         "- Only BUY and ADD signals are shown. Entry is the qualifying candle "
         "close and stop loss is that candle's low, matching the Pine script."
     )
@@ -1036,6 +1085,7 @@ comparison_config = (
     int(ema_slow_period),
     int(rsi_period),
     float(rsi_threshold),
+    tuple(sorted(buy_conditions.items())),
 )
 
 if st.button("Compare indices", type="primary"):
@@ -1045,6 +1095,8 @@ if st.button("Compare indices", type="primary"):
         st.error("Fast EMA period must be shorter than slow EMA period.")
     elif not comparison_indices:
         st.error("Select at least one index to compare.")
+    elif not any(buy_conditions.values()):
+        st.error("Enable at least one BUY condition.")
     else:
         try:
             with st.spinner("Loading Yahoo Finance benchmark history..."):
@@ -1073,6 +1125,7 @@ if st.button("Compare indices", type="primary"):
                     int(rsi_period),
                     float(rsi_threshold),
                     (n1, n2) if manual else None,
+                    buy_conditions,
                 )
             st.session_state["index_comparison"] = {
                 "config": comparison_config,
@@ -1214,6 +1267,7 @@ elif comparison:
                     int(rsi_period),
                     float(rsi_threshold),
                     (comparison["n1"], comparison["n2"]) if manual else None,
+                    buy_conditions,
                 )
                 stock_df, fundamental_failures, missing_fundamentals = (
                     apply_fundamental_filters(
@@ -1363,6 +1417,13 @@ if (
                 "N2": f"{result['n2']:.4f}",
                 f"Last {result['timeframe'].lower()} bar": str(result["last_day"]),
                 "Setup": f"{result['timeframe']} RS BUY / ADD",
+                "Enabled BUY conditions": (
+                    ", ".join(
+                        label
+                        for key, label in BUY_CONDITION_LABELS.items()
+                        if buy_conditions[key]
+                    )
+                ),
                 "Supertrend ATR": int(supertrend_period),
                 "Supertrend multiplier": float(supertrend_multiplier),
                 "Fast EMA period": int(ema_fast_period),

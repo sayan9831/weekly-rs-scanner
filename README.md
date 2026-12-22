@@ -17,6 +17,10 @@ qualifying candle's close and stop loss is its low. Choose a single supported
 Nifty index or scan the deduplicated combined universe of constituents across
 all supported indices.
 
+Each BUY rule can be switched on or off independently in the sidebar: both RS
+periods, Supertrend, EMA, RSI, and each candle condition. All are enabled by
+default to preserve the supplied Pine Script setup.
+
 Stock results include relative strength over both RS periods, an equal-weight
 combined strength score, and a cross-list rank. The sidebar also lets you
 change Supertrend, EMA, and RSI periods/thresholds, and optionally apply

@@ -17,8 +17,8 @@ android {
         applicationId = "com.sayan9831.weeklyrsscanner"
         minSdk = 29
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.7.0"
+        versionCode = 8
+        versionName = "1.8.0"
         buildConfigField("String", "APP_URL", "\"$escapedScannerUrl\"")
     }
 
