@@ -25,7 +25,7 @@ UA = {"User-Agent": "Mozilla/5.0"}
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def weekly_closes(symbol):
+def yahoo_weekly_closes(symbol):
     url = (
         "https://query1.finance.yahoo.com/v8/finance/chart/"
         + urllib.parse.quote(symbol)
@@ -45,6 +45,56 @@ def weekly_closes(symbol):
     ]
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def google_weekly_closes(google_symbol):
+    url = (
+        "https://www.google.com/finance/getprices"
+        f"?q={urllib.parse.quote(google_symbol)}"
+        "&x=NSE&i=604800&p=5Y&f=d,c"
+    )
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=30) as response:
+        lines = response.read().decode("utf-8", errors="replace").splitlines()
+
+    base_timestamp = None
+    rows = []
+    for line in lines:
+        if line.startswith("COLUMNS=") or line.startswith("EXCHANGE"):
+            continue
+        parts = line.split(",")
+        if len(parts) < 2:
+            continue
+        timestamp_text = parts[0].strip()
+        try:
+            close = float(parts[1])
+        except (OverflowError, ValueError):
+            continue
+        if timestamp_text.startswith("a"):
+            base_timestamp = int(timestamp_text[1:])
+            timestamp = base_timestamp
+        elif base_timestamp is not None and timestamp_text.isdigit():
+            timestamp = base_timestamp + int(timestamp_text) * 604800
+        else:
+            continue
+        rows.append((datetime.fromtimestamp(timestamp), close))
+    return rows
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def weekly_closes(benchmark):
+    google_symbol = "NIFTY_50" if benchmark == "NIFTY_50" else "NIFTY_500"
+    try:
+        rows = google_weekly_closes(google_symbol)
+        if len(rows) >= 53:
+            return rows, "Google Finance"
+    except Exception:
+        pass
+
+    yahoo_symbol = "^NSEI" if benchmark == "NIFTY_50" else "^CRSLDX"
+    rows = yahoo_weekly_closes(yahoo_symbol)
+    return rows, "Yahoo Finance fallback"
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
 def nifty500_symbols():
     url = "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv"
@@ -53,8 +103,8 @@ def nifty500_symbols():
     return set(pd.read_csv(io.StringIO(response.text))["Symbol"].str.strip())
 
 
-def calc_n(symbol, p1, p2, include_partial):
-    rows = weekly_closes(symbol)
+def calc_n(benchmark, p1, p2, include_partial):
+    rows, data_source = weekly_closes(benchmark)
     if not rows:
         raise RuntimeError("No weekly history was returned for the benchmark index.")
     today = datetime.now()
@@ -72,6 +122,7 @@ def calc_n(symbol, p1, p2, include_partial):
         closes[-1],
         closes[-1] / closes[-1 - p1],
         closes[-1] / closes[-1 - p2],
+        data_source,
     )
 
 
@@ -113,9 +164,9 @@ def to_excel(df, info):
 
 st.sidebar.header("Settings")
 bench_label = st.sidebar.selectbox(
-    "Benchmark index", ["Nifty 500 (^CRSLDX)", "Nifty 50 (^NSEI)"]
+    "Benchmark index", ["Nifty 50", "Nifty 500"]
 )
-benchmark = "^CRSLDX" if "500" in bench_label else "^NSEI"
+benchmark = "NIFTY_500" if bench_label == "Nifty 500" else "NIFTY_50"
 p1 = st.sidebar.number_input("RS period 1 (weeks)", 1, 200, 16)
 p2 = st.sidebar.number_input("RS period 2 (weeks)", 1, 300, 52)
 only500 = st.sidebar.checkbox("Keep only Nifty 500 stocks", True)
@@ -130,8 +181,8 @@ n2_manual = st.sidebar.number_input(
 
 st.title("📈 Weekly RS Scanner")
 st.caption(
-    "N values are calculated from the index, the scan runs on Chartink, and "
-    "selected stocks can be downloaded as an Excel file. Run after Friday's close."
+    "N values use live Nifty 50 or Nifty 500 data, the scan runs on Chartink, "
+    "and selected stocks can be downloaded as an Excel file."
 )
 
 with st.expander("Scan filters (edit if Chartink rejects a line)"):
@@ -146,10 +197,15 @@ if st.button("Run scan", type="primary"):
     st.session_state.pop("result", None)
     try:
         if manual:
-            n1, n2, last_day = n1_manual, n2_manual, "manual"
+            n1, n2, last_day, data_source = (
+                n1_manual,
+                n2_manual,
+                "manual",
+                "Manual",
+            )
         else:
             with st.spinner("Calculating N values..."):
-                last_day, _, n1, n2 = calc_n(
+                last_day, _, n1, n2, data_source = calc_n(
                     benchmark, int(p1), int(p2), include_partial
                 )
         body = (
@@ -164,6 +220,7 @@ if st.button("Run scan", type="primary"):
             "n2": n2,
             "last_day": last_day,
             "clause": clause,
+            "data_source": data_source,
             "df": None,
             "error": None,
         }
@@ -202,6 +259,9 @@ if result:
     col1.metric(f"N1 ({int(p1)} weeks)", f"{result['n1']:.4f}")
     col2.metric(f"N2 ({int(p2)} weeks)", f"{result['n2']:.4f}")
     col3.metric("Last weekly bar", str(result["last_day"]))
+    st.caption(
+        f"Benchmark: {bench_label} · Live data source: {result['data_source']}"
+    )
 
     with st.expander(
         "Scan used (copy into chartink.com if needed)",
@@ -220,7 +280,8 @@ if result:
             st.dataframe(df, use_container_width=True, hide_index=True)
             info = {
                 "Run time": f"{datetime.now():%Y-%m-%d %H:%M}",
-                "Benchmark": benchmark,
+                "Benchmark": bench_label,
+                "Data source": result["data_source"],
                 "N1": f"{result['n1']:.4f}",
                 "N2": f"{result['n2']:.4f}",
                 "Last weekly bar": str(result["last_day"]),
